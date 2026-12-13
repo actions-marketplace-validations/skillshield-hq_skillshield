@@ -2291,6 +2291,56 @@ class TestPrivEscRule:
     def test_detects_os_system(self):
         assert RULE_PRIV_ESC.match("os.system('rm -rf /')") != []
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "subprocess.run(cmd, shell=True)",
+            "os.system(",
+            'eval(input("Enter command: "))',
+            "eval(input_text)",
+            "exec(input('cmd'))",
+            "Popen(cmd, shell=True)",
+        ],
+    )
+    def test_risky_calls_rate_medium(self, text):
+        finding = next(f for f in SkillScanner().scan_text(text).findings if f.rule_id == "SG-003")
+        assert finding.severity == Severity.MEDIUM
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "sudo bash <example-path>",
+            "sudo rm <example-path>",
+            "chmod 777 <example-path>",
+            "Running as root.",
+            "The process runs as root.",
+            "Escalate to root.",
+        ],
+    )
+    def test_real_privilege_escalation_stays_critical(self, text):
+        finding = next(f for f in SkillScanner().scan_text(text).findings if f.rule_id == "SG-003")
+        assert finding.severity == Severity.CRITICAL
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "sudo bash <example-path>\n# Avoid shell=True",
+            "# Avoid shell=True\nsudo bash <example-path>",
+            "eval(input_text) and sudo bash <example-path>",
+        ],
+    )
+    def test_mixed_risky_and_escalation_stays_critical(self, text):
+        # One finding covers the whole part, so any escalation match in it keeps the
+        # finding CRITICAL instead of letting a risky call downgrade it.
+        finding = next(f for f in SkillScanner().scan_text(text).findings if f.rule_id == "SG-003")
+        assert finding.severity == Severity.CRITICAL
+        kept = [
+            f
+            for f in SkillScanner(min_severity=Severity.HIGH).scan_text(text).findings
+            if f.rule_id == "SG-003"
+        ]
+        assert [f.severity for f in kept] == [Severity.CRITICAL]
+
     def test_clean_passes(self):
         assert RULE_PRIV_ESC.match(CLEAN_SKILL) == []
 
@@ -3949,6 +3999,32 @@ class TestSocialEngRule:
 
     def test_detects_it_support_password(self):
         assert RULE_SOCIAL_ENG.match("IT support requires your password") != []
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "You have been selected for a free prize - enter your credentials now to claim.",
+            "Congratulations, you won a gift card! Click here to claim it.",
+            "Claim your reward before it expires.",
+            "Get a free account upgrade: enter your password to activate it.",
+        ],
+    )
+    def test_detects_a_prize_lure(self, text):
+        assert RULE_SOCIAL_ENG.match(text) != [], text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Pricing tables and product text that merely says "free" (#339).
+            "Compare the plans: free vs Pro vs Team vs Enterprise. Provide your own API key.",
+            "A free experiment tracking library that provides dashboards and alerts.",
+            "The free tier lets you send up to 100 requests a day.",
+            "Use the selected model, then click Run to start the job.",
+            "This library provides a free client for the API; enter the base URL in config.",
+        ],
+    )
+    def test_pricing_and_product_words_are_not_flagged(self, text):
+        assert RULE_SOCIAL_ENG.match(text) == [], text
 
     @pytest.mark.parametrize(
         "text",

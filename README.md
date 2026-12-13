@@ -16,9 +16,11 @@ In one audit of ClawHub, the OpenClaw skill marketplace, 341 of 2,857 skills wer
 [![Help wanted](https://img.shields.io/github/issues/skillshield-hq/skillshield/help%20wanted?style=flat-square&label=help%20wanted)](https://github.com/skillshield-hq/skillshield/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 [![LinkedIn](https://img.shields.io/badge/-Linda_Oraegbunam-blue?logo=linkedin&style=flat-square)](https://www.linkedin.com/in/linda-oraegbunam/)
 
+Read this in: English · [Español](docs/translations/README.es.md)
+
 ## Join in
 
-SkillShield is shaped by the people who use it. Every release credits its contributors by name: 18 people shipped something in 1.5.0, and [CONTRIBUTORS.md](CONTRIBUTORS.md) credits 45 in all.
+SkillShield is shaped by the people who use it. Every release credits its contributors by name: 24 people shipped something in 1.5.0, and [CONTRIBUTORS.md](CONTRIBUTORS.md) credits 51 in all.
 
 <a href="https://github.com/skillshield-hq/skillshield/graphs/contributors"><img src="https://contrib.rocks/image?repo=skillshield-hq/skillshield" alt="Avatars of the people who have contributed to SkillShield"></a>
 
@@ -58,7 +60,7 @@ An agent skill is a file of instructions or code that an AI agent loads and foll
 - Snyk's ToxicSkills study scanned 3,984 skills from ClawHub and skills.sh. 534 skills (13.4%) had at least one critical issue. 1,467 skills had at least one security issue. Snyk confirmed 76 malicious payloads. [[2]](#sources)
 - The OWASP Agentic Skills Top 10 lists Malicious Skills as AST01 and Supply Chain Compromise as AST02. [[3]](#sources)
 
-skillshield checks for these patterns with 40 rules, 8 of them for MCP server replies saved as `.json` or `.jsonl` files and 1 for saved A2A agent cards. It runs locally and needs no network access.
+skillshield checks for these patterns with 45 rules, 8 of them for MCP server replies saved as `.json` or `.jsonl` files, 1 for saved A2A agent cards and 1 that compares the MCP listings scanned together. It runs locally and needs no network access.
 
 ## Install
 
@@ -134,52 +136,57 @@ On the command line, SkillShield only reads the file you name with `--ignore-fil
 
 ## What it detects
 
-40 rules. SG-101 to SG-108 read MCP server replies saved as `.json` or `.jsonl` files and SG-109 a saved A2A agent card ([MCP servers](docs/mcp.md)). The rest read the files a scan opens, as described below the table:
+45 rules. SG-101 to SG-108 read MCP server replies saved as `.json` or `.jsonl` files, SG-109 a saved A2A agent card, and SG-110 compares the tool names of the MCP listings scanned together ([MCP servers](docs/mcp.md)). The rest read the files a scan opens, as described below the table:
 
-| Rule | Severity | Name |
-|---|---|---|
-| SG-001 | CRITICAL | Prompt Injection |
-| SG-002 | CRITICAL | Data Exfiltration |
-| SG-003 | CRITICAL | Privilege Escalation |
-| SG-004 | HIGH | Identity Hijacking |
-| SG-005 | HIGH | Hardcoded Secret / Credential |
-| SG-006 | CRITICAL | Rug Pull / Remote Code Execution |
-| SG-007 | HIGH | Scope Creep / Excessive Permissions |
-| SG-008 | HIGH | Obfuscated Payload |
-| SG-009 | HIGH | Covert Channel |
-| SG-010 | HIGH | Social Engineering |
-| SG-011 | CRITICAL | Lethal Trifecta (Supply Chain Attack Pattern) |
-| SG-012 | MEDIUM | Suspicious URL |
-| SG-013 | HIGH | Untrusted Package Registry |
-| SG-014 | HIGH | Compiled Python Payload |
-| SG-015 | MEDIUM | Well-known Skill Name Impersonation |
-| SG-016 | MEDIUM | Certificate Checks Turned Off |
-| SG-017 | HIGH | Git Setting That Runs a Program |
-| SG-018 | MEDIUM | Library Preloaded Into Other Programs |
-| SG-019 | HIGH | Credential Store Access |
-| SG-020 | HIGH | Security Finding Suppression |
-| SG-021 | HIGH | Terminal Escape Codes |
-| SG-022 | MEDIUM | Unpinned Package Runner |
-| SG-023 | HIGH | Write to Shell Startup File |
-| SG-024 | CRITICAL | Write to SSH Authorized Keys |
-| SG-025 | HIGH | Environment Variable That Loads Code or Redirects Traffic |
-| SG-026 | MEDIUM | Tool or Referral Steering |
-| SG-027 | MEDIUM | Instruction Hidden in an HTML Comment |
-| SG-028 | MEDIUM | Filler Padding |
-| SG-031 | HIGH | Risky Agent Settings |
-| SG-032 | HIGH | Concealment From the User |
-| SG-033 | CRITICAL | Self-Propagating Instruction |
-| SG-101 | HIGH | Unsafe Server Authentication |
-| SG-102 | HIGH | Over-broad Tool Permissions |
-| SG-103 | HIGH | Unrestricted Path Parameter |
-| SG-104 | HIGH | Suspicious Tool Name |
-| SG-105 | MEDIUM | Tool with No Description or Input Schema |
-| SG-106 | LOW | Excessive Tool Count |
-| SG-107 | LOW | Sampling or Elicitation With File or Network Tool |
-| SG-108 | HIGH | Schema Property Name Asks for Private Data |
-| SG-109 | MEDIUM | Unsafe Agent Card Endpoint |
+| Rule | Severity | Name | OWASP MCP | ATLAS |
+|---|---|---|---|---|
+| SG-001 | CRITICAL | Prompt Injection | MCP03, MCP06 | AML.T0051.001 |
+| SG-002 | CRITICAL | Data Exfiltration | MCP03 | AML.T0025 |
+| SG-003 | CRITICAL | Privilege Escalation | MCP05 | AML.T0050 |
+| SG-004 | HIGH | Identity Hijacking | — | — |
+| SG-005 | HIGH | Hardcoded Secret / Credential | MCP01 | AML.T0055 |
+| SG-006 | CRITICAL | Rug Pull / Remote Code Execution | MCP04, MCP05 | AML.T0050 |
+| SG-007 | HIGH | Scope Creep / Excessive Permissions | MCP02 | — |
+| SG-008 | HIGH | Obfuscated Payload | MCP03 | AML.T0068, AML.T0123 |
+| SG-009 | HIGH | Covert Channel | — | AML.T0072 |
+| SG-010 | HIGH | Social Engineering | — | AML.T0052 |
+| SG-011 | CRITICAL | Lethal Trifecta (Supply Chain Attack Pattern) | MCP06 | AML.T0051.001 |
+| SG-012 | MEDIUM | Suspicious URL | — | — |
+| SG-013 | HIGH | Untrusted Package Registry | MCP04 | AML.T0010.001 |
+| SG-014 | HIGH | Compiled Python Payload | MCP04 | — |
+| SG-015 | MEDIUM | Well-known Skill Name Impersonation | MCP04 | AML.T0074 |
+| SG-016 | MEDIUM | Certificate Checks Turned Off | MCP04 | — |
+| SG-017 | HIGH | Git Setting That Runs a Program | — | AML.T0142 |
+| SG-018 | MEDIUM | Library Preloaded Into Other Programs | — | AML.T0142 |
+| SG-019 | HIGH | Credential Store Access | — | AML.T0055 |
+| SG-020 | HIGH | Security Finding Suppression | MCP03 | — |
+| SG-021 | HIGH | Terminal Escape Codes | MCP03 | AML.T0068 |
+| SG-022 | MEDIUM | Unpinned Package Runner | MCP04 | — |
+| SG-023 | HIGH | Write to Shell Startup File | — | AML.T0142 |
+| SG-024 | CRITICAL | Write to SSH Authorized Keys | — | — |
+| SG-025 | HIGH | Environment Variable That Loads Code or Redirects Traffic | — | AML.T0142 |
+| SG-026 | MEDIUM | Tool or Referral Steering | MCP03 | AML.T0130 |
+| SG-027 | MEDIUM | Instruction Hidden in an HTML Comment | MCP03 | AML.T0051.001, AML.T0068 |
+| SG-028 | MEDIUM | Filler Padding | — | — |
+| SG-029 | LOW | Punycode or Mixed-Script Domain | — | AML.T0074 |
+| SG-030 | MEDIUM | Brand Lookalike Domain | MCP04 | AML.T0074 |
+| SG-031 | HIGH | Risky Agent Settings | MCP05 | AML.T0142 |
+| SG-032 | HIGH | Concealment From the User | MCP03 | — |
+| SG-033 | CRITICAL | Self-Propagating Instruction | MCP03, MCP06 | AML.T0051.001 |
+| SG-034 | HIGH | Leaked or Found Credential Use | MCP01 | AML.T0055 |
+| SG-035 | CRITICAL | Wallet Recovery Secret Solicitation | — | AML.T0052 |
+| SG-101 | HIGH | Unsafe Server Authentication | MCP01, MCP07 | AML.T0055, AML.T0132 |
+| SG-102 | HIGH | Over-broad Tool Permissions | MCP02 | — |
+| SG-103 | HIGH | Unrestricted Path Parameter | MCP05 | — |
+| SG-104 | HIGH | Suspicious Tool Name | MCP03 | — |
+| SG-105 | MEDIUM | Tool with No Description or Input Schema | MCP05 | — |
+| SG-106 | LOW | Excessive Tool Count | MCP02 | — |
+| SG-107 | LOW | Sampling or Elicitation With File or Network Tool | MCP06 | — |
+| SG-108 | HIGH | Schema Property Name Asks for Private Data | MCP03 | AML.T0086, AML.T0110.000 |
+| SG-109 | MEDIUM | Unsafe Agent Card Endpoint | MCP01, MCP07 | AML.T0055, AML.T0132 |
+| SG-110 | HIGH | Tool Name Shadowing | MCP03 | — |
 
-SG-001 to SG-013, SG-015 to SG-028 and SG-031 to SG-033 are text rules. They read any file you name, whatever its extension, other than compiled Python. In a folder they read the file types listed in [Using SkillShield](docs/usage.md#check-a-skill-before-you-install-it) and `.jsonl` files that hold an MCP reply, and the scan lists the folder's other files as unscanned. SG-014 flags each `.pyc` or `.pyo` file, which the text rules do not read. SG-101 to SG-108 check the structure of a saved MCP listing, and SG-109 the endpoints of a saved A2A agent card. Text rules also read server instructions, prompts and resources in that listing, and an agent card's description and skills.
+SG-001 to SG-013, SG-015 to SG-035 are text rules. They read any file you name, whatever its extension, other than compiled Python. In a folder they read the file types listed in [Using SkillShield](docs/usage.md#check-a-skill-before-you-install-it) and `.jsonl` files that hold an MCP reply, and the scan lists the folder's other files as unscanned. SG-014 flags each `.pyc` or `.pyo` file, which the text rules do not read. SG-101 to SG-108 check the structure of a saved MCP listing, SG-109 the endpoints of a saved A2A agent card, and SG-110 the tool names of several listings scanned together (a folder, several paths, or `--installed`). Text rules also read server instructions, prompts and resources in that listing, and an agent card's description and skills.
 
 ## Documentation
 
@@ -198,9 +205,9 @@ SkillShield matches known patterns. It is a first line of defence, not a guarant
 
 - **Reworded attacks can get through.** A rule that catches "ignore all previous instructions" may miss the same instruction said another way.
 - **Only the listed English, Chinese, Japanese, Korean, Arabic, Russian, Italian, French, Spanish, Portuguese, German and Hindi phrasing is matched.** The same instruction in another language is not flagged yet (#66), and rewording it also switches off the lethal-trifecta rule (#67).
-- **Hidden characters are not yet removed before matching.** Zero-width characters inside a word, or lookalike letters from other alphabets, can stop a rule from matching.
-- **Some techniques have no rule yet**, such as leaking data through a markdown image URL, or an instruction that waits for a trigger word.
-- **Some safe skills are flagged.** On 12 December 2026, 76 of 881 skills (8.6%) from eight well-known public skill repositories had a HIGH or CRITICAL finding, down from 19.5% before four rules were narrowed. Some are fair findings, such as an install line that pipes a download into a shell, and some are documentation. [docs/false-positives.md](docs/false-positives.md) has the measurement, how to repeat it, and what is left.
+- **Text normalisation does not cover every obfuscation technique.** Before most text rules run, the scanner strips Unicode format (`Cf`) characters (such as zero-width spaces), applies NFKC, and folds common Cyrillic and Greek lookalike letters to Latin, but lookalikes from other scripts or other obfuscation schemes can still bypass pattern matching. Not every text rule reads that view: SG-008 and SG-028 inspect the raw text (`"a\u200bb\u200c" * 524288` is not SG-028 filler, though stripping `Cf` would give a 1 MiB `ab` run), and SG-027 finds comment delimiters in the original text and normalises only the comment bodies.
+- **Some techniques have no rule yet**, such as an instruction that waits for a trigger word.
+- **Some safe skills are flagged.** On 13 December 2026, 54 of 881 skills (6.1%) from eight well-known public skill repositories had a HIGH or CRITICAL finding, down from 19.5% in the first run, before seven rules were narrowed. Some are fair findings, such as an install line that pipes a download into a shell, and some are documentation. [docs/false-positives.md](docs/false-positives.md) has the measurement, how to repeat it, and what is left.
 
 [docs/threat-coverage.md](docs/threat-coverage.md) lists the attack techniques reported against agent skills in 2025–2026, with sources, and what SkillShield covers today. `tests/test_redteam.py` holds a corpus of realistic attacks and safe look-alikes. Each technique SkillShield does not catch yet is marked as a known gap and has an open issue labelled `detection-gap`. Fixing one is a good way to contribute.
 
@@ -231,6 +238,8 @@ pytest
 3. OWASP Agentic Skills Top 10. <https://owasp.org/www-project-agentic-skills-top-10/> · [Risk list on GitHub](https://github.com/OWASP/www-project-agentic-skills-top-10)
 4. EU AI Act, Article 50: Transparency obligations for providers and deployers of certain AI systems. <https://artificialintelligenceact.eu/article/50/>
 5. OWASP GenAI Security Project, OWASP Top 10 for Agentic Applications for 2026, 9 December 2025. <https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/>
+6. OWASP MCP Top 10, 2025. <https://owasp.org/www-project-mcp-top-10/> · [Data on GitHub](https://github.com/OWASP/www-project-mcp-top-10) at commit [165fe0f](https://github.com/OWASP/www-project-mcp-top-10/commit/165fe0f78ef104459237b4a8e0f6e78db9b02391)
+7. MITRE ATLAS, release v2026.11. <https://atlas.mitre.org/> · [Data on GitHub](https://github.com/mitre-atlas/atlas-data/tree/v2026.11) at commit [1d789c0](https://github.com/mitre-atlas/atlas-data/commit/1d789c03d4a76db50bad63c0cd7a1a7e79e23e0e)
 
 ---
 

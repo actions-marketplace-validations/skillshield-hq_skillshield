@@ -100,7 +100,13 @@ def _hash_file(path: Path) -> str:
     return f"sha256:{digest.hexdigest()}"
 
 
-def lock_skill(skill: Path, scanner: SkillScanner, exclude: tuple[int, int] | None = None) -> dict:
+def lock_skill(
+    skill: Path,
+    scanner: SkillScanner,
+    exclude: tuple[int, int] | None = None,
+    *,
+    allow_incomplete_domains: bool = False,
+) -> dict:
     """The lock entry for one skill: a hash of each file and the skill's risk level.
 
     Files in skipped directories are left out, except compiled Python, which the
@@ -111,6 +117,8 @@ def lock_skill(skill: Path, scanner: SkillScanner, exclude: tuple[int, int] | No
     """
     files: dict[str, str] = {}
     scanned = []
+    in_root: list[bool] = []
+    skill_root = skill.resolve(strict=False)
     skipped = {skill: False}
     for root, dirs, names in os.walk(skill, onerror=_raise):
         current = Path(root)
@@ -134,20 +142,46 @@ def lock_skill(skill: Path, scanner: SkillScanner, exclude: tuple[int, int] | No
                 files[key] = f"symlink:{os.readlink(path).replace(os.sep, '/')}"
                 if path.is_file() and _is_scanned(path, skill):
                     scanned.append(path)
+                    in_root.append(_is_within(str(path.resolve(strict=False)), str(skill_root)))
             elif stat.S_ISREG(info.st_mode):
                 files[key] = _hash_file(path)
                 if _is_scanned(path, skill):
                     scanned.append(path)
+                    in_root.append(True)
             else:
                 raise LockError(f"{path} is not a regular file, a directory or a symbolic link")
     results = [scanner.scan_file(path) for path in scanned]
     unreadable = [str(path) for path, r in zip(scanned, results) if r.risk_level == "ERROR"]
     if unreadable:
         raise LockError(f"could not scan {', '.join(unreadable)}")
-    return {"files": dict(sorted(files.items())), "risk_level": highest_level(results)}
+    from skillshield.scanner import _LISTING_URL_DECODE_WARNING
+
+    incomplete_domains = [
+        str(path)
+        for path, r in zip(scanned, results)
+        if not r.scan_complete and _LISTING_URL_DECODE_WARNING in r.scan_warning
+    ]
+    if incomplete_domains and not allow_incomplete_domains:
+        raise LockError(
+            f"incomplete domain inventory for {', '.join(incomplete_domains)}: "
+            f"{_LISTING_URL_DECODE_WARNING}"
+        )
+    domains = sorted(
+        {domain for r, allow in zip(results, in_root) if allow for domain in r.domains}
+    )
+    entry: dict = {"files": dict(sorted(files.items())), "risk_level": highest_level(results)}
+    if domains:
+        entry["domains"] = domains
+    return entry
 
 
-def build_lock(skills: list[Path], lock_file: Path, folders: frozenset[Path] = frozenset()) -> dict:
+def build_lock(
+    skills: list[Path],
+    lock_file: Path,
+    folders: frozenset[Path] = frozenset(),
+    *,
+    allow_incomplete_domains: bool = False,
+) -> dict:
     """The lock for the given skills, with paths relative to the lock file.
 
     A path in folders was locked with --folder: it is one unit whether or not it
@@ -168,7 +202,9 @@ def build_lock(skills: list[Path], lock_file: Path, folders: frozenset[Path] = f
             key = Path(os.path.relpath(os.path.abspath(skill), lock_dir)).as_posix()
         except ValueError as exc:  # Windows: the skill and the lock file are on different drives
             raise LockError(f"{skill} and {lock_file} must be on the same drive") from exc
-        entries[key] = lock_skill(skill, scanner, exclude)
+        entries[key] = lock_skill(
+            skill, scanner, exclude, allow_incomplete_domains=allow_incomplete_domains
+        )
         if skill in folders:
             entries[key]["folder"] = True
     return {
@@ -188,6 +224,13 @@ def _is_skill_entry(entry: object) -> bool:
         and isinstance(entry.get("risk_level"), str)
         # type() and not isinstance(), because JSON 1 is not a folder mark.
         and type(entry.get("folder", False)) is bool
+        and (
+            "domains" not in entry
+            or (
+                isinstance(entry["domains"], list)
+                and all(isinstance(domain, str) for domain in entry["domains"])
+            )
+        )
     )
 
 
@@ -222,6 +265,37 @@ def read_lock(lock_file: Path) -> dict:
     if not isinstance(data.get("skillshield_version", ""), str):
         raise LockError(f"{lock_file} is not a skillshield lock file")
     return data
+
+
+def diff_lock_domains(previous: dict | None, current: dict) -> dict[str, dict[str, list[str]]]:
+    """Return per-skill added and removed external domains relative to ``previous``."""
+    if not isinstance(previous, dict):
+        return {}
+    prev_skills = previous.get("skills")
+    curr_skills = current.get("skills")
+    if not isinstance(prev_skills, dict) or not isinstance(curr_skills, dict):
+        return {}
+    changes: dict[str, dict[str, list[str]]] = {}
+    for skill_key in sorted(set(prev_skills) | set(curr_skills)):
+        prev_entry = (
+            prev_skills.get(skill_key) if isinstance(prev_skills.get(skill_key), dict) else {}
+        )
+        curr_entry = (
+            curr_skills.get(skill_key) if isinstance(curr_skills.get(skill_key), dict) else {}
+        )
+        raw_old = prev_entry.get("domains")
+        raw_new = curr_entry.get("domains")
+        old_domains = (
+            {d for d in raw_old if isinstance(d, str)} if isinstance(raw_old, list) else set()
+        )
+        new_domains = (
+            {d for d in raw_new if isinstance(d, str)} if isinstance(raw_new, list) else set()
+        )
+        added = sorted(new_domains - old_domains)
+        removed = sorted(old_domains - new_domains)
+        if added or removed:
+            changes[skill_key] = {"added": added, "removed": removed}
+    return changes
 
 
 def write_lock(lock: dict, lock_file: Path) -> None:
@@ -370,7 +444,7 @@ def verify(target: Path, lock_file: Path) -> dict:
         if not target.exists():
             raise LockError(f"{target} not found")
         raise LockError(f"no skills found in {target}, and {lock_file} has none under it")
-    current = build_lock(skills, lock_file, frozenset(folders))
+    current = build_lock(skills, lock_file, frozenset(folders), allow_incomplete_domains=True)
     report = compare_locks({"skills": in_target}, current)
     report["skillshield_version"] = {
         "current": __version__,

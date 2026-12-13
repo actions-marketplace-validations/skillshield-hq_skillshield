@@ -136,7 +136,7 @@ CRITICAL SKILL.md
 
 ```
 
-SG-011 does not report line numbers. Scan time varies from run to run.
+In plain text, SG-011 does not report line numbers. Scan time varies from run to run.
 
 ### Example: inline text
 

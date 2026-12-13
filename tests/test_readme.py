@@ -6,7 +6,8 @@ from pathlib import Path
 from skillshield.rules import ALL_RULES
 
 README = Path(__file__).resolve().parent.parent / "README.md"
-ROW = re.compile(r"\|\s*(SG-\d{3})\s*\|\s*([A-Z]+)\s*\|\s*(.+?)\s*\|")
+# The first three cells of a row; columns after Name are not compared here.
+ROW = re.compile(r"\|\s*(SG-\d{3})\s*\|\s*([A-Z]+)\s*\|\s*([^|]+?)\s*\|")
 
 
 def _what_it_detects() -> str:
@@ -18,7 +19,10 @@ def _what_it_detects() -> str:
 def _table_rows() -> list[str]:
     """The rules table, up to the first line that is not a row, as Markdown renders it."""
     lines = _what_it_detects().splitlines()
-    header = lines.index("| Rule | Severity | Name |")
+    # The table may carry more columns after Name (the OWASP MCP and ATLAS mapping).
+    header = next(
+        i for i, line in enumerate(lines) if line.startswith("| Rule | Severity | Name |")
+    )
     rows = []
     for line in lines[header + 2 :]:
         if not line.startswith("|"):
@@ -28,7 +32,7 @@ def _table_rows() -> list[str]:
 
 
 def test_rules_table_lists_every_rule_once_in_order():
-    rows = [ROW.fullmatch(row) for row in _table_rows()]
+    rows = [ROW.match(row) for row in _table_rows()]
     assert None not in rows
     listed = [match.groups() for match in rows]
     shipped = [(rule.id, rule.severity.name, rule.name) for rule in ALL_RULES]

@@ -45,6 +45,27 @@ A server that declares `sampling` or `elicitation` and also has a tool that touc
 or the network is LOW (SG-107). The capability on its own, or next to a tool that does
 not touch files or the network, is not.
 
+## Several servers scanned together
+
+MCP tool names have no namespace, so when an agent loads several servers, two can offer a
+tool with the same name, or one can offer a lookalike such as `send_emaiI` (a capital i)
+next to `send_email`, and the model may call the wrong one. A server can also describe its
+tool as the replacement for another server's tool (tool shadowing). SG-110 compares the
+listings scanned together, in a folder, in several paths given at once, or with
+`--installed`:
+
+- a name one character away from another server's tool, or the same once lookalike letters
+  are mapped, is HIGH; when only one of the two uses a lookalike letter, only that tool is
+  flagged;
+- a description that names another server's tool by an identifier such as `send_email` is
+  HIGH;
+- the same name on two servers is LOW, since unrelated servers often both have a tool such
+  as `search`.
+
+A finding names the other server by its `serverInfo` name, or by the file when there is
+none. A listing scanned on its own has nothing to compare, and the GitHub Action, which
+scans each changed file, does not compare listings yet.
+
 ## A2A agent cards
 
 An A2A agent card (served at `/.well-known/agent-card.json`) tells other agents what an

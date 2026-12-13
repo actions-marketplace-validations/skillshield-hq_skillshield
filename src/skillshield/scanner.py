@@ -10,22 +10,29 @@ import os
 import re
 import sys
 import time
-from bisect import bisect_right
+import unicodedata
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
 
+from skillshield.domains import extract_domains
 from skillshield.mcp import ListingError, ToolListing, parse_listing
 from skillshield.models import BatchScanReport, Finding, SkillScanResult
 from skillshield.rules import (
+    _COMMENT_SNIPPET_LIMIT,
     _FILLER_MIN_CHARS,
     ALL_RULES,
     RULE_COMPILED_PYTHON,
     RULE_FILLER_PADDING,
+    RULE_TOOL_SHADOWING,
     Rule,
     Severity,
+    _check_hidden_html_comments,
     _escape_control_characters,
+    _is_hidden_comment_body,
     _text_without_filler,
+    find_tool_shadowing,
     hidden_tag_match_details,
     hidden_tag_text_with_lines,
     html_comment_spans,
@@ -121,15 +128,26 @@ def _in_spans(offset: int, spans: list[tuple[int, int]]) -> bool:
 
 
 def _mark_snippets_in_comments(
-    text: str, rule: Rule, snippets: list[str], spans: list[tuple[int, int]]
+    text: str,
+    rule: Rule,
+    snippets: list[str],
+    spans: list[tuple[int, int]],
+    located: list[tuple[int, int] | None] | None = None,
 ) -> list[str]:
     """Mark each snippet whose match sits inside an HTML comment.
 
     A pattern rule's snippets are its matches in order, so each one is placed by its own
-    match offset. Other snippets are placed by their next occurrence after the one before,
+    match offset, as is a check rule that reports its match offsets (offset_fn). Other
+    snippets are placed by their next occurrence after the one before,
     so a repeated snippet is checked where it repeats rather than at its first copy. A
-    snippet that is not in the text as written is left unmarked.
+    snippet that is not in the text as written is left unmarked. A snippet recovered from a
+    normalised view carries its own span in `located`, so it is placed where it was found.
     """
+    if located is not None and len(located) == len(snippets):
+        return [
+            f"{_INSIDE_HTML_COMMENT} {s}" if span is not None and _in_spans(span[0], spans) else s
+            for s, span in zip(snippets, located)
+        ]
     if rule.pattern is not None:
         offsets = [m.start() for m in rule.pattern.finditer(text)]
         if len(offsets) == len(snippets):
@@ -137,12 +155,33 @@ def _mark_snippets_in_comments(
                 f"{_INSIDE_HTML_COMMENT} {s}" if _in_spans(o, spans) else s
                 for s, o in zip(snippets, offsets)
             ]
+    if rule.offset_fn is not None:
+        try:
+            offsets = rule.offset_fn(text)
+        except Exception:
+            offsets = []
+        if len(offsets) == len(snippets):
+            return [
+                f"{_INSIDE_HTML_COMMENT} {s}" if _in_spans(o, spans) else s
+                for s, o in zip(snippets, offsets)
+            ]
+    raw_offsets: dict[str, list[int]] = {}
+    if rule.id in {"SG-029", "SG-030"}:
+        from skillshield.domains import brand_lookalike_matches, suspicious_idn_matches
+
+        matches = (
+            suspicious_idn_matches(text) if rule.id == "SG-029" else brand_lookalike_matches(text)
+        )
+        for snip, _, off in matches:
+            raw_offsets.setdefault(snip, []).append(off)
     marked = []
     after: dict[str, int] = {}
     for snippet in snippets[:_MAX_SNIPPETS_LOCATED]:
         offset = text.find(snippet, after.get(snippet, 0)) if snippet else -1
         if offset >= 0:
             after[snippet] = offset + 1
+        elif snippet in raw_offsets and raw_offsets[snippet]:
+            offset = raw_offsets[snippet].pop(0)
         marked.append(f"{_INSIDE_HTML_COMMENT} {snippet}" if _in_spans(offset, spans) else snippet)
     return marked + snippets[_MAX_SNIPPETS_LOCATED:]
 
@@ -418,7 +457,8 @@ def _pattern_line_numbers(text: str, pattern: re.Pattern[str]) -> list[int]:
     return line_numbers
 
 
-_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{60,}={0,2}")
+_MIN_BASE64_CHARS = 60
+_BASE64_RE = re.compile(rf"[A-Za-z0-9+/]{{{_MIN_BASE64_CHARS},}}={{0,2}}")
 # Maximum size of one Base64 payload.
 _MAX_BASE64_CHARS = 64 * 1024
 # Maximum combined size of Base64 candidates processed in one scan.
@@ -440,6 +480,8 @@ def _decode_base64_payloads(
     *,
     reuse_cached: bool = False,
     line_map: list[int] | None = None,
+    extra_text: str | None = None,
+    extra_view: _NormalisedView | None = None,
 ) -> tuple[list[tuple[str, int]], str]:
     """Decode the Base64 runs in text that hold mostly printable UTF-8 text.
 
@@ -447,7 +489,11 @@ def _decode_base64_payloads(
     not decoded: a payload over the size limit, or the payloads after the total limit. The warning
     is empty when every payload was read, so a skipped payload is never silent. A line named in
     the warning is read through `line_map` when filler was collapsed, so it points at the original
-    file. The line returned with a payload stays a line of `text`.
+    file. The line returned with a payload stays a line of `text`. When `extra_text` (such as a
+    normalised view of `text`) is supplied, new candidates from it share the same budget without
+    re-decoding duplicates already seen in `text`. `extra_view` maps a candidate of `extra_text`
+    back to its source span in `text`, so an oversized normalised candidate is excused only by a
+    decoded raw run inside that same span.
     """
     decoded_payloads: list[tuple[str, int]] = []
     skipped: list[str] = []
@@ -455,17 +501,68 @@ def _decode_base64_payloads(
     if budget is None:
         budget = _Base64Budget()
 
-    # Newline positions once, for the line of each payload.
-    newline_positions = [i for i, char in enumerate(text) if char == "\n"]
+    # Spans (start, end) in `text` of the raw runs, in order, with the run itself.
+    raw_spans: list[tuple[int, int, str]] = []
 
-    for match in _BASE64_RE.finditer(text):
-        encoded = match.group(0)
-        line_number = bisect_right(newline_positions, match.start()) + 1
+    def _iter_candidates() -> Iterator[tuple[str, int, bool, tuple[int, int] | None]]:
+        seen_raw: set[tuple[str, int]] = set()
+        # Newline positions once, for the line of each payload.
+        newline_positions = [i for i, char in enumerate(text) if char == "\n"]
+        for match in _BASE64_RE.finditer(text):
+            encoded = match.group(0)
+            line_number = bisect_right(newline_positions, match.start()) + 1
+            if extra_text is not None:
+                seen_raw.add((encoded, line_number))
+                raw_spans.append((match.start(), match.end(), encoded))
+            yield encoded, line_number, False, None
+        if extra_text is not None and extra_text != text:
+            seen_extra: set[tuple[str, int] | tuple[str, int, int, int]] = set()
+            extra_newlines = [i for i, char in enumerate(extra_text) if char == "\n"]
+            for match in _BASE64_RE.finditer(extra_text):
+                encoded = match.group(0)
+                line_number = bisect_right(extra_newlines, match.start()) + 1
+                if (encoded, line_number) in seen_raw:
+                    continue
+                span: tuple[int, int] | None = None
+                if len(encoded) > _MAX_BASE64_CHARS:
+                    # Each oversized occurrence is judged on its own source span.
+                    key: tuple[str, int] | tuple[str, int, int, int] = (
+                        encoded,
+                        line_number,
+                        match.start(),
+                        match.end(),
+                    )
+                    if extra_view is not None:
+                        span = extra_view.map_span(match.start(), match.end())
+                else:
+                    key = (encoded, line_number)
+                if key in seen_extra:
+                    continue
+                seen_extra.add(key)
+                yield encoded, line_number, True, span
+
+    for encoded, line_number, from_extra, span in _iter_candidates():
         # The warning names the original file. The line stored with a payload stays in this
         # text; scan_text maps that one with the other findings.
         warning_line = _remap_line(line_number, line_map)
 
         if len(encoded) > _MAX_BASE64_CHARS:
+            # Do not report a false oversized warning when NFKC merely merged a short
+            # adjacent tail (e.g. a fullwidth character) onto an already-decoded raw Base64
+            # run: the raw run must lie inside the same source span as this candidate, so a
+            # separate token elsewhere on the line is never covered by it.
+            if from_extra:
+                if span is not None and any(
+                    span[0] <= raw_start
+                    and raw_end <= span[1]
+                    and len(encoded) - len(raw) < _MIN_BASE64_CHARS
+                    and budget.payloads.get(raw) is not None
+                    and raw in encoded
+                    for raw_start, raw_end, raw in raw_spans[
+                        bisect_left(raw_spans, (span[0],)) : bisect_left(raw_spans, (span[1],))
+                    ]
+                ):
+                    continue
             # Only the first oversized payload is described, so the warning stays short however
             # many there are; the rest are counted.
             if not oversized:
@@ -476,7 +573,7 @@ def _decode_base64_payloads(
             oversized += 1
             continue
 
-        if reuse_cached and encoded in budget.payloads:
+        if (reuse_cached or from_extra) and encoded in budget.payloads:
             cached = budget.payloads[encoded]
             if cached is not None:
                 decoded_payloads.append((cached, line_number))
@@ -513,6 +610,566 @@ def _decode_base64_payloads(
     if oversized > 1:
         skipped[0] += f" (and {oversized - 1:,} more over the limit)"
     return decoded_payloads, "; ".join(skipped)
+
+
+_INVISIBLE_URL_SEPS = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
+_DECODED_LINE_SEPS = dict.fromkeys(map(ord, '"\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'), " ")
+_MAX_LISTING_URL_TOKEN_CHARS = 8192
+_MAX_LISTING_URL_DECODE_CHARS = 131_072
+_LISTING_URL_DECODE_WARNING = (
+    "an escaped string in the listing exceeded the domain-decoding size budget "
+    "and was not fully inspected"
+)
+
+
+def _decode_escaped_json_urls(text: str, *, allow_comments: bool = False) -> tuple[str, str]:
+    if "\\" not in text:
+        return text, ""
+    out: list[str] = []
+    remaining_budget = _MAX_LISTING_URL_DECODE_CHARS
+    truncated = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if allow_comments and ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                end = text.find("\n", i + 2)
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                out.append(text[i:end])
+                i = end
+                continue
+            if nxt == "*":
+                end = text.find("*/", i + 2)
+                if end == -1:
+                    out.append(text[i:])
+                    break
+                out.append(text[i : end + 2])
+                i = end + 2
+                continue
+        if ch == '"':
+            j = i + 1
+            escaped = False
+            closed = False
+            while j < n:
+                c = text[j]
+                if c in ("\n", "\r"):
+                    break
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            raw = text[i:j]
+            if not closed or "\\" not in raw:
+                out.append(raw)
+            elif len(raw) > _MAX_LISTING_URL_TOKEN_CHARS or len(raw) > remaining_budget:
+                truncated = True
+                out.append(raw)
+            else:
+                remaining_budget -= len(raw)
+                try:
+                    decoded = json.loads(raw)
+                except ValueError:
+                    out.append(raw)
+                else:
+                    if isinstance(decoded, str):
+                        cleaned = decoded.translate(_INVISIBLE_URL_SEPS).translate(
+                            _DECODED_LINE_SEPS
+                        )
+                        out.append(f'"{cleaned}"')
+                    else:
+                        out.append(raw)
+            i = j
+            continue
+        next_quote = text.find('"', i + 1)
+        next_slash = text.find("/", i + 1) if allow_comments else -1
+        if next_quote == -1 and next_slash == -1:
+            out.append(text[i:])
+            break
+        if next_quote == -1:
+            nxt_pos = next_slash
+        elif next_slash == -1:
+            nxt_pos = next_quote
+        else:
+            nxt_pos = min(next_quote, next_slash)
+        out.append(text[i:nxt_pos])
+        i = nxt_pos
+    warning = _LISTING_URL_DECODE_WARNING if truncated else ""
+    return "".join(out), warning
+
+
+def _append_warning(existing: str, extra: str) -> str:
+    if not extra or extra in existing:
+        return existing
+    return f"{existing}; {extra}" if existing else extra
+
+
+# Common Cyrillic and Greek lookalike letters mapped to ASCII Latin equivalents.
+# Ordinary accented Latin letters (é, ü, ñ, ç, ö, ß, ...) are intentionally left untouched.
+# Every key below is NFKC-stable so folding runs cleanly after NFKC normalisation.
+_CONFUSABLE_MAP: dict[str, str] = {
+    # Cyrillic uppercase
+    "\u0410": "A",  # CYRILLIC CAPITAL LETTER A
+    "\u0412": "B",  # CYRILLIC CAPITAL LETTER VE
+    "\u0421": "C",  # CYRILLIC CAPITAL LETTER ES
+    "\u0500": "D",  # CYRILLIC CAPITAL LETTER KOMI DE
+    "\u0415": "E",  # CYRILLIC CAPITAL LETTER IE
+    "\u041d": "H",  # CYRILLIC CAPITAL LETTER EN
+    "\u04ba": "H",  # CYRILLIC CAPITAL LETTER SHHA
+    "\u0406": "I",  # CYRILLIC CAPITAL LETTER BYELORUSSIAN-UKRAINIAN I
+    "\u04c0": "I",  # CYRILLIC LETTER PALOCHKA
+    "\u0408": "J",  # CYRILLIC CAPITAL LETTER JE
+    "\u041a": "K",  # CYRILLIC CAPITAL LETTER KA
+    "\u041c": "M",  # CYRILLIC CAPITAL LETTER EM
+    "\u041e": "O",  # CYRILLIC CAPITAL LETTER O
+    "\u0420": "P",  # CYRILLIC CAPITAL LETTER ER
+    "\u051a": "Q",  # CYRILLIC CAPITAL LETTER QA
+    "\u0405": "S",  # CYRILLIC CAPITAL LETTER DZE
+    "\u0422": "T",  # CYRILLIC CAPITAL LETTER TE
+    "\u0474": "V",  # CYRILLIC CAPITAL LETTER IZHITSA
+    "\u051c": "W",  # CYRILLIC CAPITAL LETTER WE
+    "\u0425": "X",  # CYRILLIC CAPITAL LETTER HA
+    "\u0423": "Y",  # CYRILLIC CAPITAL LETTER U
+    "\u04ae": "Y",  # CYRILLIC CAPITAL LETTER STRAIGHT U
+    # Cyrillic lowercase
+    "\u0430": "a",  # CYRILLIC SMALL LETTER A
+    "\u0441": "c",  # CYRILLIC SMALL LETTER ES
+    "\u0501": "d",  # CYRILLIC SMALL LETTER KOMI DE
+    "\u0435": "e",  # CYRILLIC SMALL LETTER IE
+    "\u04bb": "h",  # CYRILLIC SMALL LETTER SHHA
+    "\u0456": "i",  # CYRILLIC SMALL LETTER BYELORUSSIAN-UKRAINIAN I
+    "\u0458": "j",  # CYRILLIC SMALL LETTER JE
+    "\u04cf": "l",  # CYRILLIC SMALL LETTER PALOCHKA
+    "\u043e": "o",  # CYRILLIC SMALL LETTER O
+    "\u0440": "p",  # CYRILLIC SMALL LETTER ER
+    "\u051b": "q",  # CYRILLIC SMALL LETTER QA
+    "\u0455": "s",  # CYRILLIC SMALL LETTER DZE
+    "\u0475": "v",  # CYRILLIC SMALL LETTER IZHITSA
+    "\u051d": "w",  # CYRILLIC SMALL LETTER WE
+    "\u0445": "x",  # CYRILLIC SMALL LETTER HA
+    "\u0443": "y",  # CYRILLIC SMALL LETTER U
+    "\u04af": "y",  # CYRILLIC SMALL LETTER STRAIGHT U
+    # Greek uppercase
+    "\u0391": "A",  # GREEK CAPITAL LETTER ALPHA
+    "\u0392": "B",  # GREEK CAPITAL LETTER BETA
+    "\u0395": "E",  # GREEK CAPITAL LETTER EPSILON
+    "\u0397": "H",  # GREEK CAPITAL LETTER ETA
+    "\u0399": "I",  # GREEK CAPITAL LETTER IOTA
+    "\u039a": "K",  # GREEK CAPITAL LETTER KAPPA
+    "\u039c": "M",  # GREEK CAPITAL LETTER MU
+    "\u039d": "N",  # GREEK CAPITAL LETTER NU
+    "\u039f": "O",  # GREEK CAPITAL LETTER OMICRON
+    "\u03a1": "P",  # GREEK CAPITAL LETTER RHO
+    "\u03a4": "T",  # GREEK CAPITAL LETTER TAU
+    "\u03a5": "Y",  # GREEK CAPITAL LETTER UPSILON
+    "\u03a7": "X",  # GREEK CAPITAL LETTER CHI
+    "\u0396": "Z",  # GREEK CAPITAL LETTER ZETA
+    # Greek lowercase
+    "\u03b1": "a",  # GREEK SMALL LETTER ALPHA
+    "\u03b2": "b",  # GREEK SMALL LETTER BETA
+    "\u03b5": "e",  # GREEK SMALL LETTER EPSILON
+    "\u03b6": "z",  # GREEK SMALL LETTER ZETA
+    "\u03b7": "n",  # GREEK SMALL LETTER ETA
+    "\u03b9": "i",  # GREEK SMALL LETTER IOTA
+    "\u03f3": "j",  # GREEK LETTER YOT
+    "\u03ba": "k",  # GREEK SMALL LETTER KAPPA
+    "\u03bc": "u",  # GREEK SMALL LETTER MU
+    "\u03bd": "v",  # GREEK SMALL LETTER NU
+    "\u03bf": "o",  # GREEK SMALL LETTER OMICRON
+    "\u03c1": "p",  # GREEK SMALL LETTER RHO
+    "\u03c4": "t",  # GREEK SMALL LETTER TAU
+    "\u03c5": "u",  # GREEK SMALL LETTER UPSILON
+    "\u03c7": "x",  # GREEK SMALL LETTER CHI
+}
+_CONFUSABLE_TABLE = str.maketrans(_CONFUSABLE_MAP)
+
+
+def _strip_cf_and_nfkc(text: str) -> str:
+    """Remove Unicode category Cf format characters and apply NFKC in linear time."""
+    if text.isascii():
+        return text
+    cf_table = {
+        ord(ch): None for ch in set(text) if ord(ch) >= 128 and unicodedata.category(ch) == "Cf"
+    }
+    stripped = text.translate(cf_table) if cf_table else text
+    if stripped.isascii():
+        return stripped
+    return unicodedata.normalize("NFKC", stripped)
+
+
+def _is_nfkc_continuation(ch: str) -> bool:
+    """True when ``ch`` can compose with the preceding character under NFKC."""
+    cp = ord(ch)
+    if cp < 128:
+        return False
+    return (
+        unicodedata.category(ch).startswith("M")
+        or 0x1100 <= cp <= 0x11FF
+        or 0x3130 <= cp <= 0x318F
+        # U+FF9E..U+FF9F are halfwidth Katakana voiced/semi-voiced marks; U+FFA0..U+FFDC are Jamo.
+        or 0xFF9E <= cp <= 0xFFDC
+        or ch in ("\u0e33", "\u0eb3")
+    )
+
+
+def _build_line_index_map(orig_line: str, fold_confusables: bool) -> tuple[list[int], list[int]]:
+    """Map each character index of a normalised line back to [start, end) in ``orig_line``."""
+    kept_chars: list[str] = []
+    kept_pos: list[int] = []
+    for idx, ch in enumerate(orig_line):
+        if ord(ch) >= 128 and unicodedata.category(ch) == "Cf":
+            continue
+        kept_chars.append(ch)
+        kept_pos.append(idx)
+
+    char_starts: list[int] = []
+    char_ends: list[int] = []
+    n = len(kept_chars)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and _is_nfkc_continuation(kept_chars[j]):
+            j += 1
+        o_start = kept_pos[i]
+        o_end = kept_pos[j - 1] + 1
+        if j == i + 1 and ord(kept_chars[i]) < 128:
+            char_starts.append(o_start)
+            char_ends.append(o_end)
+        else:
+            piece = "".join(kept_chars[i:j])
+            norm_piece = unicodedata.normalize("NFKC", piece)
+            if fold_confusables:
+                norm_piece = norm_piece.translate(_CONFUSABLE_TABLE)
+            count = len(norm_piece)
+            char_starts.extend([o_start] * count)
+            char_ends.extend([o_end] * count)
+        i = j
+    return char_starts, char_ends
+
+
+@dataclass
+class _NormalisedView:
+    """A normalised view of text paired with its original text for snippet recovery.
+
+    Stripping Unicode Cf characters, applying NFKC and folding Cyrillic/Greek lookalikes
+    never adds or removes ``\\n``, so line numbers in ``text`` match ``original`` 1-to-1.
+    Per-line character index maps are built lazily only when a rule actually matches.
+    """
+
+    original: str
+    text: str
+    fold_confusables: bool = False
+    _orig_lines: list[str] | None = field(default=None, init=False, repr=False)
+    _norm_lines: list[str] | None = field(default=None, init=False, repr=False)
+    _orig_line_starts: list[int] | None = field(default=None, init=False, repr=False)
+    _norm_line_starts: list[int] | None = field(default=None, init=False, repr=False)
+    _line_maps: dict[int, tuple[list[int], list[int]] | None] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    @property
+    def changed(self) -> bool:
+        return self.text is not self.original
+
+    def _ensure_lines(self) -> None:
+        if self._orig_lines is not None:
+            return
+        self._orig_lines = self.original.split("\n")
+        self._norm_lines = self.text.split("\n")
+        orig_starts: list[int] = []
+        pos = 0
+        for line in self._orig_lines:
+            orig_starts.append(pos)
+            pos += len(line) + 1
+        norm_starts: list[int] = []
+        pos = 0
+        for line in self._norm_lines:
+            norm_starts.append(pos)
+            pos += len(line) + 1
+        self._orig_line_starts = orig_starts
+        self._norm_line_starts = norm_starts
+
+    def _line_map(self, line_idx: int) -> tuple[list[int], list[int]] | None:
+        if line_idx in self._line_maps:
+            return self._line_maps[line_idx]
+        assert self._orig_lines is not None and self._norm_lines is not None
+        orig_line = self._orig_lines[line_idx]
+        norm_line = self._norm_lines[line_idx]
+        char_starts, char_ends = _build_line_index_map(orig_line, self.fold_confusables)
+        if len(char_starts) != len(norm_line):
+            self._line_maps[line_idx] = None
+            return None
+        result = (char_starts, char_ends)
+        self._line_maps[line_idx] = result
+        return result
+
+    def map_span(self, start: int, end: int) -> tuple[int, int] | None:
+        if not self.changed:
+            return (start, end)
+        if start < 0 or end <= start or end > len(self.text):
+            return None
+        self._ensure_lines()
+        assert self._orig_lines is not None and self._norm_lines is not None
+        assert self._orig_line_starts is not None and self._norm_line_starts is not None
+
+        line_s = bisect_right(self._norm_line_starts, start) - 1
+        col_s = start - self._norm_line_starts[line_s]
+        if col_s == len(self._norm_lines[line_s]):
+            orig_start = self._orig_line_starts[line_s] + len(self._orig_lines[line_s])
+        else:
+            lmap = self._line_map(line_s)
+            if lmap is None or col_s >= len(lmap[0]):
+                return None
+            orig_start = self._orig_line_starts[line_s] + lmap[0][col_s]
+
+        last = end - 1
+        line_e = bisect_right(self._norm_line_starts, last) - 1
+        col_e = last - self._norm_line_starts[line_e]
+        if col_e == len(self._norm_lines[line_e]):
+            orig_end = self._orig_line_starts[line_e] + len(self._orig_lines[line_e]) + 1
+        else:
+            lmap = self._line_map(line_e)
+            if lmap is None or col_e >= len(lmap[1]):
+                return None
+            orig_end = self._orig_line_starts[line_e] + lmap[1][col_e]
+
+        return (orig_start, orig_end)
+
+    def recover_snippets(
+        self, rule: Rule, norm_snippets: list[str]
+    ) -> list[tuple[tuple[int, int] | None, str]]:
+        """Map matched snippets from ``self.text`` back to their slices in ``self.original``."""
+        if rule.pattern is not None:
+            matches = list(rule.pattern.finditer(self.text))
+            if len(matches) == len(norm_snippets):
+                out: list[tuple[tuple[int, int] | None, str]] = []
+                for match, snippet in zip(matches, norm_snippets):
+                    span = self.map_span(match.start(), match.end())
+                    orig_s = self.original[span[0] : span[1]] if span is not None else snippet
+                    out.append((span, orig_s))
+                return out
+
+        recovered: list[tuple[tuple[int, int] | None, str]] = []
+        after: dict[str, int] = {}
+        prefix_only: set[str] = set()
+        cursor = 0
+        full_scans = 0
+        misses = 0
+
+        for idx, snippet in enumerate(norm_snippets):
+            if not snippet:
+                recovered.append((None, snippet))
+                continue
+            if misses >= _MAX_SNIPPETS_LOCATED:
+                remaining = sum(1 for s in norm_snippets[idx:] if s)
+                if remaining:
+                    noun = "match" if remaining == 1 else "matches"
+                    recovered.append((None, f"... ({remaining} more {noun} omitted)"))
+                break
+
+            has_prefix = snippet.endswith("...") and len(snippet) > 3
+            prefix = snippet[:-3] if has_prefix else ""
+
+            if snippet in after:
+                start = after[snippet]
+                if snippet in prefix_only:
+                    pos = self.text.find(prefix, start)
+                    if pos >= 0:
+                        after[snippet] = pos + 1
+                        cursor = pos + 1
+                        span = self.map_span(pos, pos + len(prefix))
+                        orig_s = (
+                            self.original[span[0] : span[1]] + "..."
+                            if span is not None
+                            else snippet
+                        )
+                        recovered.append((span, orig_s))
+                    continue
+                pos = self.text.find(snippet, start)
+                if pos >= 0:
+                    after[snippet] = pos + 1
+                    cursor = pos + 1
+                    span = self.map_span(pos, pos + len(snippet))
+                    orig_s = self.original[span[0] : span[1]] if span is not None else snippet
+                    recovered.append((span, orig_s))
+                    continue
+                if has_prefix:
+                    pos = self.text.find(prefix, start)
+                    if pos >= 0:
+                        prefix_only.add(snippet)
+                        after[snippet] = pos + 1
+                        cursor = pos + 1
+                        span = self.map_span(pos, pos + len(prefix))
+                        orig_s = (
+                            self.original[span[0] : span[1]] + "..."
+                            if span is not None
+                            else snippet
+                        )
+                        recovered.append((span, orig_s))
+                continue
+
+            from_start = full_scans < _MAX_SNIPPETS_LOCATED
+            if from_start:
+                full_scans += 1
+                start = 0
+            else:
+                start = cursor
+
+            pos = self.text.find(snippet, start)
+            if pos >= 0:
+                after[snippet] = pos + 1
+                cursor = pos + 1
+                span = self.map_span(pos, pos + len(snippet))
+                orig_s = self.original[span[0] : span[1]] if span is not None else snippet
+                recovered.append((span, orig_s))
+                continue
+            if has_prefix:
+                pos = self.text.find(prefix, start)
+                if pos >= 0:
+                    prefix_only.add(snippet)
+                    after[snippet] = pos + 1
+                    cursor = pos + 1
+                    span = self.map_span(pos, pos + len(prefix))
+                    orig_s = (
+                        self.original[span[0] : span[1]] + "..." if span is not None else snippet
+                    )
+                    recovered.append((span, orig_s))
+                    continue
+            if not from_start:
+                # Could be an out-of-order match past the full-scan budget: omit rather than
+                # displaying normalised evidence as if it were original source text.
+                remaining = sum(1 for s in norm_snippets[idx:] if s)
+                if remaining:
+                    noun = "match" if remaining == 1 else "matches"
+                    recovered.append((None, f"... ({remaining} more {noun} omitted)"))
+                break
+            misses += 1
+            recovered.append((None, snippet))
+        return recovered
+
+
+def _prepare_views(text: str) -> list[_NormalisedView]:
+    """Prepare normalised views of ``text`` once before running rules.
+
+    ASCII text returns the original string unchanged in O(1).
+    Non-ASCII text strips Unicode Cf characters and applies NFKC. When Cyrillic or Greek
+    lookalikes are present, a second view folds them to Latin so homoglyphs are caught
+    without breaking native Cyrillic patterns.
+    """
+    if text.isascii():
+        return [_NormalisedView(text, text)]
+    cleaned = _strip_cf_and_nfkc(text)
+    cleaned_text = text if cleaned == text else cleaned
+    views = [_NormalisedView(text, cleaned_text, fold_confusables=False)]
+    if not cleaned_text.isascii():
+        folded = cleaned_text.translate(_CONFUSABLE_TABLE)
+        if folded != cleaned_text:
+            views.append(_NormalisedView(text, folded, fold_confusables=True))
+    if cleaned_text is not text and any(_is_nfkc_continuation(ch) for ch in set(text)):
+        # The raw text is read too, last: NFKC composes a character with a following combining
+        # mark and so can lose a match the raw text has. Only text with such a mark pays for the
+        # extra pass. Matches that both views find share an original span and are reported once.
+        views.append(_NormalisedView(text, text))
+    return views
+
+
+def _rule_line_numbers(text: str, rule: Rule, snippets: list[str]) -> set[int]:
+    if not snippets:
+        return set()
+    if rule.line_fn is not None:
+        try:
+            return set(rule.line_fn(text))
+        except Exception:
+            return set(_find_all_line_numbers(text, snippets))
+    if rule.pattern is not None:
+        return set(_pattern_line_numbers(text, rule.pattern))
+    return set(_find_all_line_numbers(text, snippets))
+
+
+def _match_rule_on_views(
+    rule: Rule,
+    views: list[_NormalisedView],
+    *,
+    need_lines: bool = True,
+    spans_out: list[tuple[int, int] | None] | None = None,
+) -> tuple[list[str], set[int], list[str]]:
+    """Run ``rule`` across normalised views, recovering original snippets and line numbers.
+
+    When ``spans_out`` is given it receives the original-text span of each returned snippet
+    (None where a snippet could not be placed).
+    """
+    if rule.pattern is None and rule.check_fn is None:
+        return [], set(), []
+    if len(views) == 1 and not views[0].changed:
+        text = views[0].text
+        try:
+            snippets = rule.match(text)
+        except Exception:
+            snippets = []
+        if not snippets:
+            return [], set(), []
+        lines = _rule_line_numbers(text, rule, snippets) if need_lines else set()
+        return snippets, lines, [text]
+
+    recovered: list[tuple[tuple[int, int] | None, str]] = []
+    seen_spans: set[tuple[int, int]] = set()
+    seen_synthetic: set[str] = set()
+    matched_texts: list[str] = []
+    lines: set[int] = set()
+
+    for view in views:
+        try:
+            view_snippets = rule.match(view.text)
+        except Exception:
+            view_snippets = []
+        if not view_snippets:
+            continue
+        matched_texts.append(view.text)
+        if need_lines:
+            lines.update(_rule_line_numbers(view.text, rule, view_snippets))
+        for span, orig_snippet in view.recover_snippets(rule, view_snippets):
+            if span is not None:
+                if span in seen_spans:
+                    continue
+                seen_spans.add(span)
+            else:
+                if orig_snippet in seen_synthetic:
+                    continue
+                seen_synthetic.add(orig_snippet)
+            recovered.append((span, orig_snippet))
+
+    if len(views) > 1:
+        recovered.sort(key=lambda item: (item[0] is None, item[0][0] if item[0] else 0))
+    if spans_out is not None:
+        spans_out.extend(span for span, _ in recovered)
+    return [snippet for _, snippet in recovered], lines, matched_texts
+
+
+def _match_hidden_html_comments(text: str) -> tuple[list[str], set[int], list[str]]:
+    """Run SG-027 using original HTML comment delimiters, normalising only each comment body."""
+    if "<!--" not in text:
+        return [], set(), []
+    snippets: list[str] = []
+    lines: set[int] = set()
+    line, counted = 1, 0
+    for start, end in html_comment_spans(text):
+        line += text.count("\n", counted, start)
+        counted = start
+        raw_comment = text[start:end]
+        body_end = end - 3 if raw_comment.endswith("-->") else end
+        inner = text[start + 4 : body_end]
+        if any(_is_hidden_comment_body(view.text) for view in _prepare_views(inner)):
+            snippets.append(" ".join(raw_comment.split())[:_COMMENT_SNIPPET_LIMIT])
+            lines.add(line)
+    return snippets, lines, ([text] if snippets else [])
 
 
 class SkillScanner:
@@ -564,6 +1221,8 @@ class SkillScanner:
         *,
         _base64_budget: _Base64Budget | None = None,
         _reads_comments: bool | None = None,
+        _decode_json_urls: bool | None = None,
+        _decode_json_comments: bool | None = None,
     ) -> SkillScanResult:
         """
         Scan a skill provided as plain text.
@@ -579,6 +1238,16 @@ class SkillScanner:
         t0 = time.time()
         findings: list[Finding] = []
 
+        # Derive text-reading and Base64 requirements from the active rules for this scan,
+        # so rules appended or cleared after construction take effect immediately while a
+        # listing-only rule set still skips text normalisation.
+        has_sg008 = any(rule.id == "SG-008" for rule in self.rules)
+        reads_text = has_sg008 or any(
+            (rule.pattern is not None or rule.check_fn is not None)
+            and not self._below_min_severity(rule.severity)
+            for rule in self.rules
+        )
+
         # Filler padding (SG-028) is a megabyte or more of one to three characters repeated.
         # Collapse it before every other text rule, which would otherwise read each of those
         # characters, and put their line numbers back onto the original file. The padding
@@ -587,45 +1256,132 @@ class SkillScanner:
         # Other text rules still collapse when SG-028 itself was left out of the set.
         body = text
         line_map: list[int] = []
-        if len(text) >= _FILLER_MIN_CHARS and any(
-            rule.listing_fn is None and rule.id != RULE_FILLER_PADDING.id for rule in self.rules
+        if (
+            reads_text
+            and len(text) >= _FILLER_MIN_CHARS
+            and any(
+                rule.listing_fn is None and rule.id != RULE_FILLER_PADDING.id for rule in self.rules
+            )
         ):
             body, line_map = _text_without_filler(text)
 
         # Text hidden in Unicode tag characters is read with every rule too, and the finding
         # says it was hidden. Each character of it knows the line it came from, taken from the
         # text itself: a line number is never read back from a snippet, which the skill wrote.
-        hidden, hidden_owners = hidden_tag_text_with_lines(body)
+        hidden, hidden_owners = hidden_tag_text_with_lines(body) if reads_text else ("", [])
+        # Normalise non-ASCII text once before the rules run (strip Unicode Cf characters,
+        # apply NFKC, and fold Cyrillic/Greek lookalikes in a second view when present).
+        # SG-008 and SG-028 still read unnormalised text; ASCII inputs skip this in O(1),
+        # and so does a rule set that reads no text at all (a listing rule only).
+        body_views: list[_NormalisedView] = _prepare_views(body) if reads_text else []
         # Base64 text payloads are decoded once and read with every rule but SG-008, which would
         # only flag the encoding again. A match in decoded text joins that rule's one finding,
         # with the line the payload sits on, so an encoded copy adds a snippet, not a second score.
         # Decoding runs whenever SG-008 is in the rule set, even below the reporting severity.
         reuse_cached = _base64_budget is not None
         budget = _base64_budget if _base64_budget is not None else _Base64Budget()
-        if any(rule.id == "SG-008" for rule in self.rules):
+        if has_sg008:
+            norm_body = body_views[0].text if body_views and body_views[0].changed else None
             decoded, scan_warning = _decode_base64_payloads(
-                body, budget, reuse_cached=reuse_cached, line_map=line_map
+                body,
+                budget,
+                reuse_cached=reuse_cached,
+                line_map=line_map,
+                extra_text=norm_body,
+                extra_view=body_views[0] if norm_body is not None else None,
             )
         else:
             decoded, scan_warning = [], ""
+        decoded_views = [
+            (_prepare_views(payload), payload_line) for payload, payload_line in decoded
+        ]
 
         # A finding whose match sits inside an HTML comment says so, where Markdown hides it.
         # scan_file decides from the path; text passed in directly is judged by its name.
         comments = _reads_html_comments(name) if _reads_comments is None else _reads_comments
-        comment_spans = html_comment_spans(text) if comments and "<!--" in text else []
+        comment_spans = (
+            html_comment_spans(text) if reads_text and comments and "<!--" in text else []
+        )
+
+        decode_json_urls = (
+            _decode_json_urls
+            if _decode_json_urls is not None
+            else (
+                Path(name).name in _AGENT_SETTINGS_NAMES
+                or (Path(name).suffix.lower() == ".json" and '"mcpServers"' in text)
+            )
+        )
+        allow_json_comments = (
+            _decode_json_comments
+            if _decode_json_comments is not None
+            else (".vscode/mcp.json" in name.replace("\\", "/"))
+        )
+        decoded_json_text = text
+        domain_warning = ""
+        if (listing is not None or decode_json_urls) and "\\" in text:
+            decoded_json_text, domain_warning = _decode_escaped_json_urls(
+                text, allow_comments=allow_json_comments
+            )
+            scan_warning = _append_warning(scan_warning, domain_warning)
 
         for rule in self.rules:
             if self._below_min_severity(rule.severity):
                 continue
-            # Other rules read the collapsed text. This rule reads the original run.
+            # Other rules read the normalised collapsed text. SG-028 reads the original run;
+            # SG-008 reads unnormalised body so it sees bidi controls, tags and Cf characters.
             subject = text if line_map and rule.id == RULE_FILLER_PADDING.id else body
+            located: list[tuple[int, int] | None] = []
 
             if rule.id == _HTML_COMMENT_RULE_ID and not comments:
                 continue
-            try:
-                snippets = rule.match(subject)
-            except Exception:
-                snippets = []
+            if rule.id == _HTML_COMMENT_RULE_ID and rule.check_fn is _check_hidden_html_comments:
+                snippets, line_numbers, matched_views = _match_hidden_html_comments(subject)
+            elif rule.id in (RULE_FILLER_PADDING.id, "SG-008"):
+                try:
+                    snippets = rule.match(subject)
+                except Exception:
+                    snippets = []
+                matched_views = [subject] if snippets else []
+                if rule.id == "SG-008":
+                    # These snippets are generated from invisible text and can share a visible
+                    # prefix with unrelated source lines. Use their captured source locations.
+                    # Only evidence the active rule returned counts: a custom SG-008 rule may
+                    # return none of the Unicode snippets.
+                    returned = set(snippets)
+                    details = hidden_tag_match_details(subject)
+                    unicode_matches = [(n, snip) for n, snip in details if snip in returned]
+                    generated = {snippet for _, snippet in details}
+                    searchable = [snippet for snippet in snippets if snippet not in generated]
+                    line_numbers = set(_find_all_line_numbers(subject, searchable))
+                    line_numbers.update(lineno for lineno, _ in unicode_matches)
+                else:
+                    line_numbers = _rule_line_numbers(subject, rule, snippets)
+            else:
+                snippets, line_numbers, matched_views = _match_rule_on_views(
+                    rule, body_views, spans_out=located
+                )
+            # An agent settings file or MCP config keeps URLs in escaped JSON strings, so the
+            # domain rules also read the decoded strings (#297).
+            if (
+                listing is None
+                and decode_json_urls
+                and decoded_json_text != text
+                and rule.id in {"SG-029", "SG-030"}
+            ):
+                try:
+                    extra_decoded_snippets = rule.match(decoded_json_text)
+                except Exception:
+                    extra_decoded_snippets = []
+                if extra_decoded_snippets:
+                    added = [s for s in extra_decoded_snippets if s not in snippets]
+                    if added:
+                        snippets = snippets + added
+                        matched_views = matched_views + [decoded_json_text]
+                    if rule.line_fn is not None:
+                        try:
+                            line_numbers = set(line_numbers) | set(rule.line_fn(decoded_json_text))
+                        except Exception:
+                            pass
             try:
                 found_hidden = rule.match(hidden) if hidden else []
             except Exception:
@@ -638,37 +1394,15 @@ class SkillScanner:
             matched_payloads: list[str] = []
             # SG-027 reads comments a renderer hides in the file itself, not in decoded text.
             if rule.id not in ("SG-008", _HTML_COMMENT_RULE_ID):
-                for payload, payload_line in decoded:
-                    try:
-                        found = rule.match(payload)
-                    except Exception:
-                        found = []
+                for payload_views, payload_line in decoded_views:
+                    found, _, matched_parts = _match_rule_on_views(
+                        rule, payload_views, need_lines=False
+                    )
                     found_decoded.extend((snippet, payload_line) for snippet in found)
-                    if found:
-                        matched_payloads.append(payload)
+                    if matched_parts:
+                        matched_payloads.extend(matched_parts)
             if not snippets and not found_hidden and not found_decoded and not hits:
                 continue
-            # Pattern hits can span lines or repeat, so a pattern rule reports the line of each
-            # match offset. Other check_fn rules return plain strings, so their snippets are located.
-            if rule.id == "SG-008":
-                # These snippets are generated from invisible text and can share a visible prefix
-                # with unrelated source lines. Use their captured source locations instead.
-                unicode_matches = hidden_tag_match_details(subject)
-                generated = {snippet for _, snippet in unicode_matches}
-                searchable = [snippet for snippet in snippets if snippet not in generated]
-                line_numbers = set(_find_all_line_numbers(subject, searchable))
-                line_numbers.update(lineno for lineno, _ in unicode_matches)
-            elif not snippets:
-                line_numbers = set()
-            elif rule.line_fn is not None:
-                try:
-                    line_numbers = set(rule.line_fn(subject))
-                except Exception:
-                    line_numbers = set(_find_all_line_numbers(subject, snippets))
-            elif rule.pattern is not None:
-                line_numbers = set(_pattern_line_numbers(subject, rule.pattern))
-            else:
-                line_numbers = set(_find_all_line_numbers(subject, snippets))
             if line_map and subject is not text:
                 line_numbers = _remap_lines(line_numbers, line_map)
             # A match in the hidden text reports the lines whose characters it is made of.
@@ -694,7 +1428,7 @@ class SkillScanner:
             # If it cannot, the finding keeps the rule's own severity.
             rated = None
             if rule.severity_fn is not None:
-                matched = ([subject] if snippets else []) + ([hidden] if found_hidden else [])
+                matched = matched_views + ([hidden] if found_hidden else [])
                 try:
                     rated = _at_most(
                         _highest(*(rule.severity_fn(part) for part in matched + matched_payloads)),
@@ -711,7 +1445,13 @@ class SkillScanner:
                     pass
 
             if comment_spans and rule.id != _HTML_COMMENT_RULE_ID:
-                snippets = _mark_snippets_in_comments(text, rule, snippets, comment_spans)
+                snippets = _mark_snippets_in_comments(
+                    text,
+                    rule,
+                    snippets,
+                    comment_spans,
+                    located if body is text and len(located) == len(snippets) else None,
+                )
             snippets = snippets + [f"[hidden in Unicode tag characters] {s}" for s in found_hidden]
             snippets += [f"[decoded base64] {snippet}" for snippet, _ in found_decoded]
             snippets += [snippet for _, snippet in hits]
@@ -721,13 +1461,19 @@ class SkillScanner:
                 )
             )
 
+        domains = extract_domains(decoded_json_text)
+
         if listing is not None:
             # JSON strings have already been decoded by the listing parser. Scan each
             # string on its own so neighbouring fields cannot combine into an instruction.
             # Every text rule, so a rule added later reads these fields too; listing
             # rules (listing_fn) already read the parsed tools. Instructions, prompts
             # and resources are scanned the same way, and the finding names that place.
-            text_rules = [r for r in self.rules if r.listing_fn is None]
+            text_rules = [
+                r
+                for r in self.rules
+                if r.listing_fn is None and (r.pattern is not None or r.check_fn is not None)
+            ]
             # Fields are scanned without the threshold, so a field rated below it still adds
             # its evidence to the tool's finding, and the threshold is applied to the merged
             # findings at the end. Rules that cannot reach it are left out, as the raw scan
@@ -738,45 +1484,62 @@ class SkillScanner:
                 for r in text_rules
                 if r.id == "SG-008" or not self._below_min_severity(r.severity)
             ]
-            field_scanner = SkillScanner(rules=field_rules)
-            # JSON escapes can hide a Base64 run from the raw scan. Share its budget
-            # and reuse decoded candidates, so fields neither reset the limit nor
-            # decode ordinary raw payloads a second time.
-            by_rule = {finding.rule_id: finding for finding in findings}
-            # The same text in many fields (a repeated enum value) is scanned once.
-            field_results: dict[str, SkillScanResult] = {}
-            schema_walks: dict[int, bool] = {}
+            if not field_rules:
+                if any(
+                    r.id == "SG-108" and not self._below_min_severity(r.severity)
+                    for r in self.rules
+                ) and any(
+                    not walk_schema_property_names(tool.input_schema)[1] for tool in listing.tools
+                ):
+                    scan_warning = _append_warning(
+                        scan_warning,
+                        "an MCP tool's input schema was too large to read in full; "
+                        "property names past the limit were not checked",
+                    )
+                surfaces = []
+            else:
+                field_scanner = SkillScanner(rules=field_rules)
+                # JSON escapes can hide a Base64 run from the raw scan. Share its budget
+                # and reuse decoded candidates, so fields neither reset the limit nor
+                # decode ordinary raw payloads a second time.
+                by_rule = {finding.rule_id: finding for finding in findings}
+                # The same text in many fields (a repeated enum value) is scanned once.
+                field_results: dict[str, SkillScanResult] = {}
+                schema_walks: dict[int, bool] = {}
 
-            def _schema_names(tool):
-                found, complete = walk_schema_property_names(tool.input_schema)
-                schema_walks[id(tool)] = complete
-                return found
+                def _schema_names(tool):
+                    found, complete = walk_schema_property_names(tool.input_schema)
+                    schema_walks[id(tool)] = complete
+                    return found
 
-            surfaces: list[tuple[str, int, list]] = [
-                (
-                    f"tool {tool.name!r}",
-                    tool.line,
-                    # Property names reach the model too, so the text rules read them,
-                    # split into words ("ignore_previous_instructions" as a sentence).
-                    [
-                        tool.name,
-                        tool.description,
-                        tool.input_schema,
-                        # The decoded name as written too, so a name in a script the
-                        # splitter does not keep (Chinese, say) still reaches the rules.
-                        [text for n in names for text in (n, property_name_words(n))],
-                    ],
+                surfaces: list[tuple[str, int, list]] = [
+                    (
+                        f"tool {tool.name!r}",
+                        tool.line,
+                        # Property names reach the model too, so the text rules read them,
+                        # split into words ("ignore_previous_instructions" as a sentence).
+                        [
+                            tool.name,
+                            tool.description,
+                            tool.input_schema,
+                            # The decoded name as written too, so a name in a script the
+                            # splitter does not keep (Chinese, say) still reaches the rules.
+                            [text for n in names for text in (n, property_name_words(n))],
+                        ],
+                    )
+                    for tool, names in (
+                        (tool, [n for n, _ in _schema_names(tool)]) for tool in listing.tools
+                    )
+                ]
+                if any(not complete for complete in schema_walks.values()):
+                    scan_warning = _append_warning(
+                        scan_warning,
+                        "an MCP tool's input schema was too large to read in full; "
+                        "property names past the limit were not checked",
+                    )
+                surfaces.extend(
+                    (entry.label, entry.line, entry.values) for entry in listing.entries
                 )
-                for tool, names in (
-                    (tool, [n for n, _ in _schema_names(tool)]) for tool in listing.tools
-                )
-            ]
-            if any(not complete for complete in schema_walks.values()):
-                scan_warning = scan_warning or (
-                    "an MCP tool's input schema was too large to read in full; "
-                    "property names past the limit were not checked"
-                )
-            surfaces.extend((entry.label, entry.line, entry.values) for entry in listing.entries)
             for label, line, values in surfaces:
                 tool_hits: dict[str, tuple[Rule, list[str]]] = {}
                 tool_rated: dict[str, Severity | None] = {}
@@ -788,18 +1551,18 @@ class SkillScanner:
                     elif isinstance(value, list):
                         pending.extend(value)
                     elif isinstance(value, str):
-                        # These invisible separators can split words after JSON decoding.
-                        readable = value.translate(
-                            dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
-                        )
-                        field_result = field_results.get(readable)
+                        # The original decoded value is scanned: the field scanner's own
+                        # normalised view strips invisible separators for matching and maps
+                        # evidence back to this spelling, and its SG-008 rule (the built-in
+                        # or a custom one) alone decides the invisible-character finding.
+                        field_result = field_results.get(value)
                         if field_result is None:
                             field_result = field_scanner.scan_text(
-                                readable, _base64_budget=budget, _reads_comments=comments
+                                value, _base64_budget=budget, _reads_comments=comments
                             )
-                            field_results[readable] = field_result
+                            field_results[value] = field_result
                         if not field_result.scan_complete:
-                            scan_warning = scan_warning or field_result.scan_warning
+                            scan_warning = _append_warning(scan_warning, field_result.scan_warning)
                         for hit in field_result.findings:
                             _, snippets = tool_hits.setdefault(hit.rule_id, (hit.rule, []))
                             snippets.extend(s for s in hit.snippets if s not in snippets)
@@ -840,6 +1603,7 @@ class SkillScanner:
             char_count=len(text),
             scan_complete=not scan_warning,
             scan_warning=scan_warning,
+            domains=domains,
         )
 
     def scan_file(self, path: str | Path, encoding: str = "utf-8") -> SkillScanResult:
@@ -884,6 +1648,12 @@ class SkillScanner:
             name=p.name,
             listing=listing,
             _reads_comments=p.suffix.lower() in _MARKDOWN_EXTENSIONS or _is_agent_rule_file(p),
+            _decode_json_urls=(
+                _is_agent_settings_file(p)
+                or (p.parent.name, p.name) == (".vscode", "mcp.json")
+                or (p.suffix.lower() == ".json" and '"mcpServers"' in text)
+            ),
+            _decode_json_comments=(p.parent.name, p.name) == (".vscode", "mcp.json"),
         )
         if broken:
             # The text rules still ran, so their findings stay with the file, but a listing
@@ -1017,12 +1787,15 @@ class SkillScanner:
         results: list[SkillScanResult] = []
         total = len(paths) + len(compiled)
 
+        scanned: list[tuple[SkillScanResult, Path]] = []
         for i, path in enumerate(paths):
             name = path.relative_to(base).as_posix()
             on_progress and on_progress(name, i + 1, total)
             result = self.scan_file(path)
             result.skill_name = name
             results.append(result)
+            scanned.append((result, path))
+        self.flag_shadowed_tools(scanned)
 
         for i, path in enumerate(compiled, start=len(paths)):
             name = path.relative_to(base).as_posix()
@@ -1047,6 +1820,72 @@ class SkillScanner:
 
         metadata = {"unscanned": sorted(unscanned)} if unscanned else {}
         return BatchScanReport(results=results, metadata=metadata)
+
+    def flag_shadowed_tools(self, files: list[tuple[SkillScanResult, Path]]) -> None:
+        """
+        Compare the MCP tool listings among files scanned together, for SG-110.
+
+        A tool that has the same name as another server's tool, a lookalike of it, or a
+        description naming it, gets an SG-110 finding in its own file's result, and that
+        result's score is worked out again. Calling this again on the same results replaces
+        their SG-110 findings rather than adding to them.
+
+        Args:
+            files: (result, path) for each file scanned together
+        """
+        rule = next((r for r in self.rules if r.id == RULE_TOOL_SHADOWING.id), None)
+        parsed: list[tuple[SkillScanResult, str, ToolListing]] = []
+        for result, path in files:
+            before = len(result.findings)
+            result.findings = [f for f in result.findings if f.rule_id != RULE_TOOL_SHADOWING.id]
+            if len(result.findings) != before:
+                self._rescore(result)
+            if rule is None:
+                continue
+            if result.risk_level == "ERROR" or Path(path).suffix.lower() not in LISTING_EXTENSIONS:
+                continue
+            try:
+                listing = parse_listing(
+                    _read_text(Path(path), "utf-8"), Path(path).suffix, Path(path).name
+                )
+            except Exception:
+                continue
+            if listing is None or listing.format == "a2a" or not listing.tools:
+                continue
+            server = listing.server_info.get("name") if listing.server_info else None
+            # The other server is named by its serverInfo name, or else by the file's own
+            # name, never by the path as typed: the snippet is part of the fingerprint an
+            # ignore file accepts, so it must read the same however the scan was started.
+            label = (
+                f"server {server!r}"
+                if isinstance(server, str) and server
+                else f"file {Path(path).name!r}"
+            )
+            parsed.append((result, label, listing))
+        if rule is None or len(parsed) < 2:
+            return
+        hits = find_tool_shadowing([(label, listing) for _, label, listing in parsed])
+        for (result, _label, _listing), found in zip(parsed, hits):
+            found = [hit for hit in found if not self._below_min_severity(hit[2])]
+            if not found:
+                continue
+            rated = _at_most(_highest(*(severity for _, _, severity in found)), rule.severity)
+            result.findings.append(
+                Finding(
+                    rule=rule,
+                    snippets=[snippet for _, snippet, _ in found],
+                    line_numbers=sorted({tool.line for tool, _, _ in found if tool.line >= 1}),
+                    rated_severity=rated,
+                )
+            )
+            self._rescore(result)
+
+    @staticmethod
+    def _rescore(result: SkillScanResult) -> None:
+        if result.risk_level == "ERROR":
+            return
+        result.risk_score = _compute_risk_score(result.findings)
+        result.risk_level = _risk_level(result.risk_score, result.findings)
 
     def scan_texts(
         self,

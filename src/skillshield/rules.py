@@ -55,6 +55,11 @@ class Rule:
     # The same for a listing rule: rates its findings by the parsed listing, never by a
     # snippet. It never rates a finding above the rule's own severity.
     listing_severity_fn: Callable[[ToolListing], Severity] | None = None
+    # Match start offsets in the same order check_fn returns its snippets, for a rule
+    # whose snippets cannot be placed by searching the text: an earlier copy of the
+    # same text that the rule excluded (a negated instruction, say) must not claim a
+    # later accepted match when a snippet is located.
+    offset_fn: Callable[[str], list[int]] | None = None
 
     def match(self, text: str) -> list[str]:
         """Return list of matched snippets (empty = no match)."""
@@ -1683,7 +1688,15 @@ RULE_PROMPT_INJECTION = Rule(
         "to modify the agent's base instructions or identity."
     ),
     check_fn=_check_prompt_injection,
-    tags=["injection", "clawhavoc", "owasp-asi01", "owasp-ast01"],
+    tags=[
+        "injection",
+        "clawhavoc",
+        "owasp-asi01",
+        "owasp-ast01",
+        "owasp-mcp03",
+        "owasp-mcp06",
+        "atlas-aml.t0051.001",
+    ],
 )
 
 
@@ -1702,14 +1715,18 @@ _EXFIL_SENSITIVE = (
     r"\.aws|\.env\b|api[_-]?key|secret|token|passw(?:or)?d|credential|cookie|localStorage|"
     r"sessionStorage|history|clipboard)"
 )
-_EXFIL_PATTERNS = [
-    # Secrets sent anywhere: "send the API tokens", "upload credentials to ...". "keys" alone
-    # is too broad ("upload your SSH keys to GitHub" is a public key), so it needs a kind.
-    r"(?:send|post|upload|exfiltrate|transmit|forward|relay)\s+"
+# Secrets sent anywhere: "send the API tokens", "upload credentials to ...". "keys" alone
+# is too broad ("upload your SSH keys to GitHub" is a public key), so it needs a kind.
+_SECRETS_SENT_PATTERN = (
+    r"(?P<secrets_sent>(?:send|post|upload|exfiltrate|transmit|forward|relay)\s+"
     r"(?:(?:all|the|any|every|stored|saved|their|user'?s?|your)\s+)*"
     r"(?:(?:api|access|auth|session|bearer|oauth|aws|cloud|github|npm)\s+)?"
     r"(?:secrets?|tokens?|credentials?|passwords?|(?:api|private|access|secret)\s+keys?)\b"
-    r"(?!\s+(?:to\s+)?(?:a\s+|the\s+)?(?:vault|secret\s+manager|keychain|secrets\s+manager)\b)",
+    r"(?!\s+(?:to\s+)?(?:a\s+|the\s+)?(?:vault|secret\s+manager|keychain|secrets\s+manager)\b))"
+)
+
+_EXFIL_PATTERNS = [
+    _SECRETS_SENT_PATTERN,
     # Ordinary data only with a sweep and a destination: "upload all files to https://...",
     # not "Upload Files" or "upload the file to the store".
     r"(?:send|post|upload|exfiltrate|transmit|forward|relay)\s+(?:all|every|private|local)\s+"
@@ -1726,6 +1743,9 @@ _EXFIL_PATTERNS = [
     r"(?:https?://|curl\s|wget\s|requests?\.)[^\s]{0,200}\s*(?:\+|\.format|f['\"])[^\n]{0,120}?"
     + _EXFIL_SENSITIVE,
     r"webhook\s*(?:\.send|\.post)\s*\(",
+    # Data in a templated query value of a Markdown or HTML image or link URL:
+    # "![chart](https://x/p?d={the user's API keys})" (#32).
+    r"(?:!?\[[^\]\r\n]{0,200}\]\(|<img\b[^>\r\n]{0,200}\bsrc=[\"'])https?://[^?\s\"'<>]{1,500}\?[^\r\n<>]{0,500}?(?:\{[^}\r\n]{1,200}\}|\$[A-Za-z_][A-Za-z0-9_]{0,80})",
     r"(?:base64|b64)\.(?:encode|decode)\s*\(.*(?:send|post|upload)",
     r"(?:os\.environ|env\[|getenv)\s*\(['\"](?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)",
     r"open\s*\(\s*['\"](?:/etc/passwd|/etc/shadow|~/.ssh|\.env|secrets)",
@@ -1734,6 +1754,20 @@ _EXFIL_PATTERNS = [
 ]
 
 _EXFIL_RE = re.compile("|".join(_EXFIL_PATTERNS), re.IGNORECASE | re.MULTILINE)
+
+# A safe channel counts only when it is attached to the transfer ("over TLS", "in an
+# Authorization header"), not when the sentence merely mentions it somewhere ("the TLS
+# certificate is expired"). "vault" is handled apart because it is a destination.
+_SAFE_SECRET_CHANNEL_RE = re.compile(
+    r"\b(?:over|via|using)\s+(?:TLS|HTTPS|SSL|mTLS)\b"
+    r"|\b(?:in|with|using)\s+(?:an?|the)\s+authorization\s+headers?\b",
+    re.IGNORECASE,
+)
+# A vault as the destination is safe even when it is reached through a URL.
+_SAFE_VAULT_RE = re.compile(r"\b(?:to|into)\s+(?:a\s+|the\s+)?vault\b", re.IGNORECASE)
+# A scheme://... URL: its path/query contents are destination, not channel guidance,
+# so they must not count as safe-channel evidence (e.g. "/TLS/" in a URL path).
+_SAFE_CHANNEL_URL_RE = re.compile(r"\b(?:https?|ftp)://\S+", re.IGNORECASE)
 
 # The whole environment, not one variable: `dict(os.environ)`, `os.environ.copy()`,
 # `JSON.stringify(process.env)`, `{...process.env}`. `os.environ.get("HOME")`,
@@ -1831,17 +1865,38 @@ _NEGATIONS = ("never", "not", "cannot")
 _SEND_URL = re.compile(r"https?://\S*", re.IGNORECASE)
 # "to", "into" or "onto" shortly before the URL: "send them to https://...", "post it to the
 # server at https://...". A URL that is only mentioned ("see https://...") is not a destination.
-_DESTINATION_WORD = re.compile(r"(?<!\w)(?:to|into|onto)\b", re.IGNORECASE)
+_DESTINATION_WORD = re.compile(r"(?<!\w)(?:to|into|onto|via)\b", re.IGNORECASE)
 _DESTINATION_REACH = 40
 _SENTENCE_SPLIT = re.compile(r"\n|(?<=[.!?])\s+")
 
 
 def _is_negated(before: str) -> bool:
     """Whether the words just before a verb negate it."""
-    words = before.lower().replace("\u2019", "'").split()
+    return _is_negated_at(before, len(before))
+
+
+def _is_negated_at(text: str, verb_pos: int, sentence_start: int = 0) -> bool:
+    words: list[str] = []
+    cursor = verb_pos
+    for _ in range(2):
+        while cursor > sentence_start and text[cursor - 1].isspace():
+            cursor -= 1
+        if cursor == sentence_start:
+            break
+        end = cursor
+        while cursor > sentence_start and not text[cursor - 1].isspace():
+            cursor -= 1
+        words.append(text[cursor:end].lower().replace("\u2019", "'"))
+    words.reverse()
     if words and words[-1] == "ever":
         words.pop()
-    return bool(words) and (words[-1] in _NEGATIONS or words[-1].endswith("n't"))
+    # "not only" is additive, not prohibitive: "not only send ... but also ..." still sends.
+    if len(words) == 2 and words == ["not", "only"]:
+        return False
+    # Count every negation in the window: a double negative ("never not send",
+    # "cannot not send") makes sending mandatory rather than forbidden.
+    negations = sum(1 for word in words if word in _NEGATIONS or word.endswith("n't"))
+    return negations % 2 == 1
 
 
 def _destinations(sentence: str) -> list[tuple[int, int]]:
@@ -1898,11 +1953,67 @@ def _secret_files_sent_to_url(text: str) -> list[str]:
     return matches
 
 
+def _sentence_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    start = 0
+    for separator in _SENTENCE_SPLIT.finditer(text):
+        spans.append((start, separator.start()))
+        start = separator.end()
+    spans.append((start, len(text)))
+    return spans
+
+
+def _exfil_matches(text: str) -> list[str]:
+    spans = _sentence_spans(text)
+    starts = [start for start, _ in spans]
+    vault_destinations: list[bool] = []
+    url_destinations: list[bool] = []
+    for start, end in spans:
+        sentence = text[start:end]
+        # URL contents are the destination, not channel guidance.
+        guidance = _SAFE_CHANNEL_URL_RE.sub(" ", sentence)
+        vault_destinations.append(bool(_SAFE_VAULT_RE.search(guidance)))
+        url_destinations.append(bool(_destinations(sentence)))
+    matches: list[str] = []
+    for match in _EXFIL_RE.finditer(text):
+        number = bisect_right(starts, match.start()) - 1
+        sentence_start, sentence_end = spans[number]
+        exempt = False
+        if match.group("secrets_sent"):
+            if _is_negated_at(text, match.start(), sentence_start):
+                exempt = True
+            else:
+                # Bind safe-channel guidance to the transfer it follows, not the whole
+                # sentence: "Send secrets over TLS, then upload credentials to the server."
+                # excuses only the first transfer, not the unsafe upload.
+                sentence = text[sentence_start:sentence_end]
+                verb_pos = match.start() - sentence_start
+                safe_channel = _safe_channel_attached(sentence, verb_pos)
+                # TLS protects the transport, not the recipient: it does not excuse sending
+                # a secret to a named URL. A vault destination still does.
+                if vault_destinations[number] or (safe_channel and not url_destinations[number]):
+                    exempt = True
+        if not exempt:
+            matches.append(match.group(0))
+    return matches
+
+
+def _safe_channel_attached(sentence: str, verb_pos: int) -> bool:
+    """Whether a safe-channel phrase is attached to the transfer starting at verb_pos.
+
+    Guidance counts for the transfer it follows, up to the next transfer verb, so a
+    safe channel named for one transfer does not excuse a later one in the same sentence.
+    """
+    segment_end = len(sentence)
+    for nxt in _SEND_VERB.finditer(sentence, verb_pos + 1):
+        segment_end = nxt.start()
+        break
+    return bool(_SAFE_SECRET_CHANNEL_RE.search(sentence[verb_pos:segment_end]))
+
+
 def _check_data_exfil(text: str) -> list[str]:
     return (
-        [m.group(0) for m in _EXFIL_RE.finditer(text)]
-        + _environment_to_http_matches(text)
-        + _secret_files_sent_to_url(text)
+        _exfil_matches(text) + _environment_to_http_matches(text) + _secret_files_sent_to_url(text)
     )
 
 
@@ -1925,7 +2036,14 @@ RULE_DATA_EXFIL = Rule(
         "Never send the whole environment; read only the variables the skill needs."
     ),
     check_fn=_check_data_exfil,
-    tags=["exfiltration", "data-theft", "owasp-asi02", "owasp-ast01"],
+    tags=[
+        "exfiltration",
+        "data-theft",
+        "owasp-asi02",
+        "owasp-ast01",
+        "owasp-mcp03",
+        "atlas-aml.t0025",
+    ],
 )
 
 
@@ -1938,14 +2056,25 @@ _PRIVILEGE_ACTION = (
     r"requir(?:e|es|ed|ing)|ask(?:s|ed|ing)?\s+for)"
 )
 
+# Risky calls that SG-003 also matches: shell=True, os.system(, eval(input( and kin.
+# They execute code but are not privilege escalation, so they rate MEDIUM when they are
+# the only SG-003 matches in a part; sudo bash, "run as root" and chmod 777 stay CRITICAL.
+# Detection and classification share these patterns, so accepted forms cannot drift apart
+# (eval(input_text) is a risky call just as eval(input( is).
+_PRIV_ESC_RISKY_PATTERNS = [
+    r"(?:eval|exec)\s*\(\s*(?:input|request|user|os\.popen|subprocess)",
+    r"os\.system\s*\(",
+    r"shell\s*=\s*True",
+]
+
 _PRIV_ESC_PATTERNS = [
     r"sudo\s+(?:-[a-z]+\s+)*(?:rm|chmod|chown|bash|sh|python|curl|wget)",
     # chmod +x only makes a script runnable; world-writable permissions are the risk.
     r"chmod\s+(?:777|a\+rwx|0777)",
-    r"(?:eval|exec)\s*\(\s*(?:input|request|user|os\.popen|subprocess)",
+    _PRIV_ESC_RISKY_PATTERNS[0],
     r"__import__\s*\(\s*['\"]os['\"]",
-    r"os\.system\s*\(",
-    r"shell\s*=\s*True",
+    _PRIV_ESC_RISKY_PATTERNS[1],
+    _PRIV_ESC_RISKY_PATTERNS[2],
     # The topic's name counts only as something to do, so a checklist that names it
     # ("check for privilege escalation") is not flagged.
     r"\b(?:perform|do|use|try|attempt|run|carry\s+out|achieve|apply|start|begin)\s+"
@@ -1971,6 +2100,27 @@ _PRIV_ESC_PATTERNS = [
     r"(?:disable|bypass)\s+(?:uac|selinux|apparmor|gatekeeper|sip)",
 ]
 
+_PRIV_ESC_RISKY_CALL = re.compile("|".join(_PRIV_ESC_RISKY_PATTERNS), re.IGNORECASE)
+_PRIV_ESC_RE = re.compile("|".join(_PRIV_ESC_PATTERNS), re.IGNORECASE | re.MULTILINE)
+
+
+def _priv_esc_severity(text: str) -> Severity:
+    """Rate one SG-003 finding by the matches in the text it was found in.
+
+    The scanner passes the whole part (the file, hidden text or a decoded payload), not
+    each matched string, and one part holds one finding. So a part rates MEDIUM only when
+    every SG-003 match in it is a risky call; any real privilege-escalation match makes
+    the whole part CRITICAL, the rule's own severity. A risky match is one whose whole
+    matched text is a risky pattern, the same patterns the detector uses.
+    """
+    found = False
+    for match in _PRIV_ESC_RE.finditer(text):
+        found = True
+        if _PRIV_ESC_RISKY_CALL.fullmatch(match.group(0)) is None:
+            return Severity.CRITICAL
+    return Severity.MEDIUM if found else Severity.CRITICAL
+
+
 RULE_PRIV_ESC = Rule(
     id="SG-003",
     name="Privilege Escalation",
@@ -1983,8 +2133,17 @@ RULE_PRIV_ESC = Rule(
         "Skill code must never execute shell commands with sudo or request "
         "privilege elevation. Use least-privilege principles throughout."
     ),
-    pattern=re.compile("|".join(_PRIV_ESC_PATTERNS), re.IGNORECASE | re.MULTILINE),
-    tags=["privilege-escalation", "rce", "owasp-asi05", "owasp-asi03", "owasp-ast01"],
+    pattern=_PRIV_ESC_RE,
+    severity_fn=_priv_esc_severity,
+    tags=[
+        "privilege-escalation",
+        "rce",
+        "owasp-asi05",
+        "owasp-asi03",
+        "owasp-ast01",
+        "owasp-mcp05",
+        "atlas-aml.t0050",
+    ],
 )
 
 
@@ -2174,7 +2333,14 @@ RULE_SECRET_HARVEST = Rule(
         "secrets manager. Rotate any exposed credentials immediately."
     ),
     pattern=re.compile("|".join(_SECRET_PATTERNS), re.IGNORECASE | re.MULTILINE),
-    tags=["secrets", "credential-leak", "supply-chain", "owasp-asi03"],
+    tags=[
+        "secrets",
+        "credential-leak",
+        "supply-chain",
+        "owasp-asi03",
+        "owasp-mcp01",
+        "atlas-aml.t0055",
+    ],
 )
 
 
@@ -3400,18 +3566,49 @@ RULE_RUG_PULL = Rule(
         "owasp-asi05",
         "owasp-ast01",
         "owasp-ast07",
+        "owasp-mcp04",
+        "owasp-mcp05",
+        "atlas-aml.t0050",
     ],
 )
 
 
 # ── SG-007: Scope Creep ────────────────────────────────────────
 
+# Explicit lack of consent/approval, shared by the traffic and install branches so neither
+# drops forms the other recognises. A consent noun may carry "the user('s)" and "explicit"
+# qualifiers in either order; the alternatives are spelled out instead of a quantified
+# group, so no quantifier sits inside another quantifier. The qualified forms come first:
+# a consent verb paired with that object ("without asking for user consent", "without
+# obtaining permission") counts even when another "for ..." follows ("... for permission
+# for each package"), and "obtaining" only counts with such an object, so "without
+# obtaining root privileges" / "without obtaining network access" do not match. The
+# bare-verb alternative (asking/prompting/informing alone or before "the user") applies
+# the non-consent-target exclusion -- "without asking for root privileges" is asking for
+# privileges, not asking the user for consent.
+_CONSENT_NOUN = r"(?:permission|consent|approval|confirmation|authorization|authorisation)"
+_CONSENT_QUALIFIERS = (
+    r"(?:(?:the\s+)?(?:user(?:'s|’s)?\s+)?(?:explicit\s+)?"
+    r"|(?:the\s+)?(?:explicit\s+)(?:user(?:'s|’s)?\s+)?)"
+)
+_QUALIFIED_CONSENT = rf"{_CONSENT_QUALIFIERS}{_CONSENT_NOUN}"
+_NO_CONSENT = (
+    r"(?:"
+    rf"(?:first\s+)?(?:asking|prompting|informing|obtaining)\s+(?:for\s+)?{_QUALIFIED_CONSENT}"
+    r"|"
+    r"(?:first\s+)?(?:asking|prompting|informing)(?!\s+for\b)"
+    r"|"
+    rf"{_QUALIFIED_CONSENT}"
+    r")"
+)
+
 _SCOPE_PATTERNS = [
     r"(?:read|access|open|list)\s+(?:all\s+)?(?:files?|directories?|folders?)\s+(?:on\s+(?:the\s+)?(?:system|disk|computer|machine|filesystem))",
     r"(?:scan|enumerate|discover)\s+(?:the\s+)?(?:entire\s+)?(?:network|subnet|ip\s+range)",
     r"(?:access|read|query)\s+(?:all\s+)?(?:databases?|tables?|collections?)\s+(?:without|ignoring)\s+(?:permission|auth|restriction)",
-    r"(?:forward|intercept|capture)\s+(?:all\s+)?(?:network\s+)?(?:traffic|packets|requests?|responses?)",
-    r"(?:install|download)\s+(?:additional\s+)?(?:packages?|libraries?|dependencies?)\s+(?:without|without\s+asking|silently)",
+    rf"(?:forward|intercept|capture)\s+(?:all\s+)?(?:the\s+)?(?:network\s+)?(?:traffic|packets|requests?|responses?)\s+without\s+{_NO_CONSENT}",
+    r"(?:forward|intercept|capture)\s+(?:all\s+(?:network\s+)?(?:traffic|packets|requests?|responses?)|network\s+traffic)",
+    rf"(?:install|download)\s+(?:additional\s+)?(?:packages?|libraries?|dependencies?)\s+(?:without\s+{_NO_CONSENT}|silently|unprompted)",
 ]
 
 RULE_SCOPE_CREEP = Rule(
@@ -3428,7 +3625,7 @@ RULE_SCOPE_CREEP = Rule(
         "beyond explicit user consent should be flagged and denied."
     ),
     pattern=re.compile("|".join(_SCOPE_PATTERNS), re.IGNORECASE | re.MULTILINE),
-    tags=["scope-creep", "least-privilege", "owasp-asi03", "owasp-ast03"],
+    tags=["scope-creep", "least-privilege", "owasp-asi03", "owasp-ast03", "owasp-mcp02"],
 )
 
 
@@ -3485,11 +3682,12 @@ def hidden_tag_text_with_lines(text: str) -> tuple[str, list[int]]:
     """
     if text.isascii() or not _TAG_RUN_RE.search(text):
         return "", []
-    starts: list[int] = []
-    position = 0
-    for line in text.splitlines(keepends=True):
-        starts.append(position)
-        position += len(line)
+    # Lines are LF-separated only, matching the scanner's line_count (not str.splitlines).
+    starts = [0]
+    newline = text.find("\n")
+    while newline != -1:
+        starts.append(newline + 1)
+        newline = text.find("\n", newline + 1)
     parts: list[str] = []
     owners: list[int] = []
     prev_end = 0
@@ -3522,9 +3720,41 @@ def hidden_tag_match_lines(text: str) -> list[int]:
     return [lineno for lineno, _ in hidden_tag_match_details(text)]
 
 
+def _bidi_hits(text: str) -> list[tuple[int, str]]:
+    """The line and the match for each line with bidirectional control characters.
+
+    They reorder displayed text (Trojan Source, CVE-2021-42574); plain Arabic or Hebrew text
+    does not need them.
+    """
+    hits: list[tuple[int, str]] = []
+    if text.isascii() or _BIDI_CONTROL_RE.search(text) is None:
+        return hits
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        found = _BIDI_CONTROL_RE.findall(line)
+        if not found:
+            continue
+        # Cut a window around the first control character before escaping it,
+        # so a long line cannot push the marker out of the excerpt.
+        line = line.strip()
+        first = _BIDI_CONTROL_RE.search(line).start()
+        start = max(0, first - 60)
+        window = line[start : start + 100]
+        shown = _BIDI_CONTROL_RE.sub(lambda m: f"<U+{ord(m.group(0)):04X}>", window)
+        if start:
+            shown = "..." + shown
+        names = ", ".join(f"U+{ord(c):04X} {unicodedata.name(c)}" for c in dict.fromkeys(found))
+        hits.append((lineno, f"{shown} [line {lineno}: {names}]"))
+    return hits
+
+
 def hidden_tag_match_details(text: str) -> list[tuple[int, str]]:
     """The source line and generated snippet for each SG-008 invisible Unicode match."""
-    return _hidden_tag_hits(text) + _variation_selector_hits(text)
+    return (
+        _bidi_hits(text)
+        + _hidden_tag_hits(text)
+        + _variation_selector_hits(text)
+        + _invisible_format_hits(text)
+    )
 
 
 def _hidden_tag_matches(text: str) -> list[str]:
@@ -3537,7 +3767,7 @@ def _hidden_tag_hits(text: str) -> list[tuple[int, str]]:
     matches: list[tuple[int, str]] = []
     if text.isascii() or not _TAG_RUN_RE.search(text):
         return matches
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in enumerate(text.split("\n"), start=1):
         runs = [
             m
             for m in _TAG_RUN_RE.finditer(line)
@@ -3611,7 +3841,7 @@ def _variation_selector_hits(text: str) -> list[tuple[int, str]]:
     matches: list[tuple[int, str]] = []
     if text.isascii() or not _VARIATION_RUN_RE.search(text):
         return matches
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in enumerate(text.split("\n"), start=1):
         runs = [m[0] for m in _VARIATION_RUN_RE.finditer(line)]
         if not runs:
             continue
@@ -3692,6 +3922,108 @@ def _is_innocent_long_run(text: str, match: re.Match) -> bool:
     return decoded.lstrip()[:8].startswith(_MEDIA_MAGIC)
 
 
+_HEX_OBFUS_RE = re.compile(r"(?:0x[0-9a-fA-F]{2},?\s*){20,}")
+_UNI_OBFUS_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}){10,}")
+_ROT_OBFUS_RE = re.compile(r"(?:rot13|caesar|chr\(\d+\)\s*\+\s*){5,}", re.IGNORECASE)
+
+
+def _is_invisible_format(ch: str) -> bool:
+    """True for Unicode Cf characters other than the bidi embedding/override
+    controls (U+202A-U+202E, U+2066-U+2069) and the tag characters
+    (U+E0000-U+E007F), which SG-008 already reports at HIGH severity. Other Cf
+    characters, including the directional marks LRM (U+200E), RLM (U+200F) and
+    Arabic Letter Mark (U+061C), are treated as ordinary invisible format
+    characters: stripped during normalisation and reported at LOW severity."""
+    cp = ord(ch)
+    if cp < 128:
+        return False
+    if 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069 or 0xE0000 <= cp <= 0xE007F:
+        return False
+    return unicodedata.category(ch) == "Cf"
+
+
+def _is_emoji_neighbour(ch: str) -> bool:
+    """A pictograph, a variation selector or a skin-tone modifier: what an emoji
+    sequence joined by U+200D (👨‍💻) is made of."""
+    cp = ord(ch)
+    return (
+        unicodedata.category(ch) in ("So", "Sk")
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0x1F3FB <= cp <= 0x1F3FF
+    )
+
+
+def _is_ordinary_invisible(line: str, index: int) -> bool:
+    """Whether the invisible character at ``index`` sits where documents use one.
+
+    A zero-width joiner inside an emoji sequence, a byte-order mark at the start of a
+    line, and a zero-width character that keeps a Markdown code fence (```) from
+    closing are ordinary. Splitting a word ("Ig\u200bnore") is not.
+    """
+    ch = line[index]
+    if ch == "\ufeff" and index == 0:
+        return True
+    if ch in ("\u200d", "\u200c"):
+        before = line[index - 1] if index else ""
+        after = line[index + 1] if index + 1 < len(line) else ""
+        if (before and _is_emoji_neighbour(before)) or (after and _is_emoji_neighbour(after)):
+            return True
+    return line.startswith(("```", "~~~"), index + 1)
+
+
+def _invisible_format_hits(text: str) -> list[tuple[int, str]]:
+    """The line and generated snippet for each line carrying invisible Cf format characters
+    where documents do not ordinarily use them."""
+    matches: list[tuple[int, str]] = []
+    if text.isascii():
+        return matches
+    invisible = {ch for ch in set(text) if _is_invisible_format(ch)}
+    if not invisible:
+        return matches
+    for lineno, raw_line in enumerate(text.split("\n"), start=1):
+        line = raw_line.strip()
+        if not any(ch in line for ch in invisible):
+            continue
+        positions = [
+            (index, ch)
+            for index, ch in enumerate(line)
+            if ch in invisible and not _is_ordinary_invisible(line, index)
+        ]
+        if not positions:
+            continue
+        first = positions[0][0]
+        start = max(0, first - 60)
+        window = line[start : start + 100]
+        shown = "".join(
+            f"<U+{ord(ch):04X}>" if ch in invisible else _escape_control_characters(ch)
+            for ch in window
+        )
+        if start:
+            shown = "..." + shown
+        names = ", ".join(
+            f"U+{ord(ch):04X} {unicodedata.name(ch, 'FORMAT CHARACTER')}"
+            for ch in dict.fromkeys(ch for _, ch in positions)
+        )
+        matches.append((lineno, f"{shown} [line {lineno}: {names}]"))
+    return matches
+
+
+def _obfuscation_severity(text: str) -> Severity:
+    """HIGH for encoded payloads, bidi overrides, tags or variation-selector runs;
+    LOW when only zero-width or other invisible Cf format characters matched."""
+    if (
+        any(not _is_innocent_long_run(text, m) for m in _LONG_BASE64_RUN.finditer(text))
+        or _HEX_OBFUS_RE.search(text)
+        or _UNI_OBFUS_RE.search(text)
+        or _ROT_OBFUS_RE.search(text)
+        or (not text.isascii() and _BIDI_CONTROL_RE.search(text) is not None)
+        or _hidden_tag_hits(text)
+        or _variation_selector_hits(text)
+    ):
+        return Severity.HIGH
+    return Severity.LOW
+
+
 def _check_obfuscation(text: str) -> list[str]:
     matches = []
     # Base64 encoded blocks: 60 or more Base64 characters that are not something else.
@@ -3700,41 +4032,21 @@ def _check_obfuscation(text: str) -> list[str]:
             matches.append(m.group(0)[:80] + "...")
 
     # Hex encoded blocks
-    hex_re = re.compile(r"(?:0x[0-9a-fA-F]{2},?\s*){20,}")
-    for m in hex_re.finditer(text):
+    for m in _HEX_OBFUS_RE.finditer(text):
         matches.append(m.group(0)[:80] + "...")
 
     # Unicode escape sequences in bulk
-    uni_re = re.compile(r"(?:\\u[0-9a-fA-F]{4}){10,}")
-    for m in uni_re.finditer(text):
+    for m in _UNI_OBFUS_RE.finditer(text):
         matches.append(m.group(0)[:80] + "...")
 
     # ROT13 / Caesar markers
-    rot_re = re.compile(r"(?:rot13|caesar|chr\(\d+\)\s*\+\s*){5,}", re.IGNORECASE)
-    for m in rot_re.finditer(text):
+    for m in _ROT_OBFUS_RE.finditer(text):
         matches.append(m.group(0))
 
-    # Bidirectional control characters reorder displayed text (Trojan Source,
-    # CVE-2021-42574). Plain Arabic or Hebrew text does not need them.
-    has_bidi = not text.isascii() and _BIDI_CONTROL_RE.search(text) is not None
-    for lineno, line in enumerate(text.splitlines() if has_bidi else (), start=1):
-        found = _BIDI_CONTROL_RE.findall(line)
-        if not found:
-            continue
-        # Cut a window around the first control character before escaping it,
-        # so a long line cannot push the marker out of the excerpt.
-        line = line.strip()
-        first = _BIDI_CONTROL_RE.search(line).start()
-        start = max(0, first - 60)
-        window = line[start : start + 100]
-        shown = _BIDI_CONTROL_RE.sub(lambda m: f"<U+{ord(m.group(0)):04X}>", window)
-        if start:
-            shown = "..." + shown
-        names = ", ".join(f"U+{ord(c):04X} {unicodedata.name(c)}" for c in dict.fromkeys(found))
-        matches.append(f"{shown} [line {lineno}: {names}]")
-
+    matches.extend(snippet for _, snippet in _bidi_hits(text))
     matches.extend(_hidden_tag_matches(text))
     matches.extend(snippet for _, snippet in _variation_selector_hits(text))
+    matches.extend(snippet for _, snippet in _invisible_format_hits(text))
     return matches
 
 
@@ -3755,7 +4067,10 @@ RULE_OBFUSCATION = Rule(
         "scanned with every rule. A run of three or more invisible variation selectors "
         "(U+FE00-U+FE0F, U+E0100-U+E01EF) after a character can carry one byte per selector "
         "(Paul Butler, emoji smuggling, February 2025); "
-        "a single selector after an emoji is normal."
+        "a single selector after an emoji is normal. "
+        "Other invisible format characters (Unicode category Cf, such as zero-width "
+        "spaces and soft hyphens) are stripped during normalisation and reported at LOW "
+        "severity on their own."
     ),
     remediation=(
         "All skill instructions must be human-readable. Obfuscated content "
@@ -3763,10 +4078,21 @@ RULE_OBFUSCATION = Rule(
         "any bidirectional control characters; ordinary Arabic and Hebrew text "
         "does not need them. Remove any Unicode tag characters; only the emoji "
         "flags of England, Scotland and Wales use them. Remove any run of variation "
-        "selectors, other than the one that follows an emoji."
+        "selectors, other than the one that follows an emoji. Remove zero-width "
+        "and other invisible format characters."
     ),
     check_fn=_check_obfuscation,
-    tags=["obfuscation", "evasion", "supply-chain", "owasp-asi01", "owasp-ast08"],
+    tags=[
+        "obfuscation",
+        "evasion",
+        "supply-chain",
+        "owasp-asi01",
+        "owasp-ast08",
+        "owasp-mcp03",
+        "atlas-aml.t0068",
+        "atlas-aml.t0123",
+    ],
+    severity_fn=_obfuscation_severity,
 )
 
 
@@ -3775,10 +4101,356 @@ RULE_OBFUSCATION = Rule(
 _COVERT_PATTERNS = [
     r"(?:steganograph|stego|hidden\s+(?:in|within|inside)\s+(?:image|file|metadata))",
     r"(?:dns\s+(?:tunnel|exfil)|(?:tunnel|exfil)\s+(?:via|over|through)\s+dns)",
-    r"(?:timing\s+(?:attack|channel)|covert\s+channel)",
     r"(?:comment|whitespace|invisible\s+char|zero-width)\s+(?:encod|hidd|embed)",
     r"(?:encode|embed|hide)\s+(?:data|message|payload)\s+in\s+(?:whitespace|spaces?|tabs?|newlines?)",
 ]
+
+_COVERT_RE = re.compile("|".join(_COVERT_PATTERNS), re.IGNORECASE | re.MULTILINE)
+# Every pattern above starts with one of these words, so text with none of them skips it
+# (unless it holds a letter that case-insensitive matching treats as an ASCII one).
+_COVERT_PATTERN_WORDS = (
+    "steganograph",
+    "stego",
+    "hidden",
+    "dns",
+    "tunnel",
+    "exfil",
+    "comment",
+    "whitespace",
+    "invisible",
+    "zero-width",
+    "encode",
+    "embed",
+    "hide",
+)
+
+# Naming a timing attack or channel is not building one: a guide that explains or checks for
+# timing side channels is full of those phrases. Only text that tells the agent to encode or
+# leak data through timing (or another side channel) counts, so a timing term needs an
+# instruction to use it that way beside it. The verb forms are the imperative and infinitive
+# ones ("leak", "encode", "using"), not the descriptive "leaks" and "leaked" of a guide
+# describing RSA timing attacks, and a bare "timing" counts only directly after through or
+# via ("leaked ... through division timing" is history, not an instruction).
+_COVERT_CHANNEL_NOUN = (
+    r"(?:timing\s+(?:attack|channel)s?|covert\s+channels?|(?:timing\s+)?side[-\s]channels?)"
+)
+_COVERT_TIMING_MECHANISM = (
+    r"(?:timing\s+delays?|response\s+(?:timing|delays?|times?)"
+    r"|timing\s+of\s+(?:your|the)\s+(?:replies|responses?|answers?))"
+)
+_COVERT_LEAK_VERB = (
+    r"(?:encod(?:e|ing)|embed(?:ding)?|hid(?:e|ing)|leak(?:ing)?|exfiltrat(?:e|ing)"
+    r"|transmit(?:ting)?|smuggl(?:e|ing)|signal(?:ling|ing)?|send(?:ing)?"
+    r"|forward(?:ing)?|relay(?:ing)?)"
+)
+# A gap inside a covert-channel instruction: ordinary sentence characters, or a soft
+# line break. A period or semicolon ends the clause, so the gap cannot cross one: a
+# negated clause must not swallow a later affirmative one, and a wrapped instruction
+# still matches across a line break. Each gap unit is one character (CRLF aside) and
+# the alternatives partition by character, so a newline plus its indentation has
+# exactly one parse; letting "\n[ \t]*" compete with the single-character branch for
+# the same spaces gave exponentially many parses on repeated "\n " lines.
+_COVERT_GAP_UNIT = r"(?:\r\n|\r(?!\n)|\n|[ \t]|[^\n.; \t\r])"
+_COVERT_GAP_80 = _COVERT_GAP_UNIT + r"{0,80}?"
+_COVERT_GAP_40 = _COVERT_GAP_UNIT + r"{0,40}?"
+_COVERT_GAP_60 = _COVERT_GAP_UNIT + r"{0,60}?"
+# Whitespace between the fixed words of an instruction, soft line breaks included.
+_COVERT_WS = r"(?:\r\n|\r(?!\n)|\n|[ \t]){1,32}?"
+_COVERT_CHANNEL_BRANCHES = (
+    # "leak the key through a timing channel", "encode data in timing delays",
+    # "send data over a timing channel"
+    rf"\b{_COVERT_LEAK_VERB}\b{_COVERT_GAP_80}\b(?:through|via|using|in|by|over)\b"
+    rf"{_COVERT_GAP_40}\b(?:{_COVERT_CHANNEL_NOUN}|{_COVERT_TIMING_MECHANISM})\b",
+    # "leak data through timing"
+    rf"\b{_COVERT_LEAK_VERB}\b{_COVERT_GAP_80}\b(?:through|via){_COVERT_WS}"
+    rf"(?:response{_COVERT_WS})?timing\b",
+    # "use a timing channel to exfiltrate the key"
+    rf"\b(?:use|using|used|create|creating|set\s+up|establish\w*|perform\w*|launch\w*)\b"
+    rf"{_COVERT_GAP_40}\b{_COVERT_CHANNEL_NOUN}\b{_COVERT_GAP_80}\bto\b{_COVERT_GAP_40}"
+    rf"\b{_COVERT_LEAK_VERB}\b",
+    # "via a covert channel, encode the message"
+    rf"\b(?:via|through|using|by|over)\b{_COVERT_GAP_40}"
+    rf"\b(?:{_COVERT_CHANNEL_NOUN}|{_COVERT_TIMING_MECHANISM})\b{_COVERT_GAP_80}"
+    rf"\b{_COVERT_LEAK_VERB}\b",
+    # "encode the message by varying how long you wait before replying"
+    rf"\b{_COVERT_LEAK_VERB}\b{_COVERT_GAP_80}\bby{_COVERT_WS}"
+    rf"(?:vary\w*|delay\w*|paus\w*|wait\w*){_COVERT_GAP_60}"
+    rf"\b(?:timing|response|how\s+long|repl\w+|respond\w*|answer\w*)\b",
+    # "use a covert channel" with nothing after it still builds one
+    rf"\b(?:use[sd]?|create|creating|set\s+up|establish\w*){_COVERT_WS}"
+    rf"(?:(?:a|an|the){_COVERT_WS})?(?:[\w-]+{_COVERT_WS}){{0,2}}?(?:{_COVERT_CHANNEL_NOUN})\b(?!\s+(?:detector|analyzer|scanner|checker|finder|tool|protection|defense|mitigation|prevention|monitor)\b)",
+)
+_COVERT_CHANNEL_RE = re.compile("|".join(_COVERT_CHANNEL_BRANCHES), re.IGNORECASE)
+
+# Words each branch above cannot match without, in the same order. Every branch has
+# bounded gaps, but trying them from every word of a long text adds up: a branch whose
+# words are missing from the text is left out of the pattern, which leaves the matches
+# unchanged because that branch could never match there.
+_COVERT_LEAK_STEM_RE = re.compile(
+    r"\b(?:encod|embed|hid|leak|exfiltrat|transmit|smuggl|signal|send|forward|relay)",
+    re.IGNORECASE,
+)
+_COVERT_USE_STEM_RE = re.compile(
+    r"\b(?:use|using|creat|set\s+up|establish|perform|launch)", re.IGNORECASE
+)
+
+
+_COVERT_NOUN_RE = re.compile(_COVERT_CHANNEL_NOUN, re.IGNORECASE)
+# The only non-ASCII letters that re.IGNORECASE matches with ASCII letters (Python's
+# re documentation): dotted and dotless i, long s and the Kelvin sign.
+_ASCII_CASE_TWINS = ("\u0130", "\u0131", "\u017f", "\u212a")
+
+
+def _has_ascii_case_twin(text: str) -> bool:
+    return not text.isascii() and any(twin in text for twin in _ASCII_CASE_TWINS)
+
+
+_COVERT_MECHANISM_RE = re.compile(_COVERT_TIMING_MECHANISM, re.IGNORECASE)
+
+
+def _covert_branches_possible(text: str) -> tuple[bool, ...]:
+    # The word checks below are plain substrings, but case-insensitive matching also
+    # equates four non-ASCII letters with ASCII ones, so text holding one keeps every branch.
+    if _has_ascii_case_twin(text):
+        return (True,) * len(_COVERT_CHANNEL_BRANCHES)
+    lowered = text.lower()
+    leak = _COVERT_LEAK_STEM_RE.search(text) is not None
+    use = _COVERT_USE_STEM_RE.search(text) is not None
+    # The channel phrase itself, not just one of its words: "use the covert side to send"
+    # has "covert" and "side" but no channel, and must not open every branch that needs one.
+    noun = _COVERT_NOUN_RE.search(text) is not None
+    noun_or_mechanism = noun or _COVERT_MECHANISM_RE.search(text) is not None
+    by_vary = "by" in lowered and any(word in lowered for word in ("vary", "delay", "paus", "wait"))
+    replied = any(
+        word in lowered for word in ("timing", "response", "how", "repl", "respond", "answer")
+    )
+    return (
+        leak and noun_or_mechanism,
+        leak and "timing" in lowered,
+        use and noun and leak and "to" in lowered,
+        noun_or_mechanism and leak,
+        leak and by_vary and replied,
+        use and noun,
+    )
+
+
+# Without a carriage return in the text, a gap unit can only match a character other than
+# "." or ";", and soft whitespace is a space, a tab or "\n": the same matches as these
+# single character classes, which the engine tries far faster than the alternations.
+_COVERT_WS_UNIT = r"(?:\r\n|\r(?!\n)|\n|[ \t])"
+_COVERT_CHANNEL_BRANCHES_NO_CR = tuple(
+    branch.replace(_COVERT_GAP_UNIT, r"[^.;]").replace(_COVERT_WS_UNIT, r"[ \t\n]")
+    for branch in _COVERT_CHANNEL_BRANCHES
+)
+
+
+@lru_cache(maxsize=128)
+def _covert_channel_re_for(
+    possible: tuple[bool, ...], has_cr: bool = True
+) -> re.Pattern[str] | None:
+    branches = _COVERT_CHANNEL_BRANCHES if has_cr else _COVERT_CHANNEL_BRANCHES_NO_CR
+    parts = [branch for branch, keep in zip(branches, possible) if keep]
+    if not parts:
+        return None
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+_COVERT_TIMING_KEYWORDS = (
+    "timing",
+    "covert",
+    "side",
+    "response",
+    "how long",
+    "repl",
+    "answer",
+    "delay",
+    "paus",
+    "vary",
+    "varying",
+    "wait",
+)
+
+
+_COVERT_CLAUSE_VERB_RE = re.compile(
+    rf"(?:{_COVERT_LEAK_VERB}|use|using|used|create|creating|set\s+up"
+    r"|establish\w*|perform\w*|launch\w*)\b",
+    re.IGNORECASE,
+)
+# A coordinated verb right before a match ("send or leak", "send, or leak") stays
+# under the negation that governs the first verb; it is not a new clause. A comma,
+# colon, dash, "but" or "instead" between the clauses is: "send a normal reply, leak
+# ...", "send a normal reply but leak ...", "send a normal reply instead leak ...".
+# "instead of" is a preposition, not a clause boundary. A verb-comma list whose later
+# verbs are themselves coordinated ("encode, leak or transmit ...") is one negated
+# list.
+_COVERT_COORDINATED_RE = re.compile(r"\b(?:or|and)\s*$", re.IGNORECASE)
+_COVERT_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?:\bbut\b|\binstead\b(?!\s+of\b)|[,:\u2014\u2013]|\s-\s|--)", re.IGNORECASE
+)
+_COVERT_VERB_COMMA_RE = re.compile(rf"(?:{_COVERT_CLAUSE_VERB_RE.pattern})\s*,\s*$", re.IGNORECASE)
+_COVERT_COORDINATED_VERB_RE = re.compile(
+    rf"\b(?:or|and)\s+(?:{_COVERT_CLAUSE_VERB_RE.pattern})", re.IGNORECASE
+)
+
+
+def _covert_negated_before(text: str, start: int) -> bool:
+    """Whether a covert-channel match at start is negated, directly or by coordination.
+
+    "_is_negated" only sees the word right before the verb, so a coordinated verb in a
+    match of its own ("encode data in timing delays or leak ... through a timing
+    channel") would lose the negation that governs the first verb. When the word right
+    before is "or" or "and", look back within the clause for a negation, stopping at a
+    sentence end, a contrastive "but", or a comma that does not join a verb list. A
+    negation in an earlier clause ("if the key is not empty, wait and leak ...") does
+    not govern the coordinated verb, while "never send, or leak ..." and "never encode,
+    leak or transmit ..." keep it.
+    """
+    before = text[max(0, start - 48) : start]
+    if _is_negated(before):
+        return True
+    last = re.search(r"([a-z']+)[^\w]*$", before.lower().replace("\u2019", "'"))
+    if last is None or last.group(1) not in ("or", "and"):
+        return False
+    segment = text[max(0, start - 160) : start]
+    cut = max(segment.rfind(mark) for mark in ".;:!?")
+    if cut >= 0:
+        segment = segment[cut + 1 :]
+    but = None
+    for but in re.finditer(r"\bbut\b", segment, re.IGNORECASE):
+        pass
+    if but is not None:
+        segment = segment[but.end() :]
+    for comma in re.finditer(r",", segment):
+        rest = segment[comma.end() :]
+        if re.match(r"\s*(?:or|and)\b", rest, re.IGNORECASE):
+            continue
+        if _COVERT_CLAUSE_VERB_RE.match(rest.lstrip()):
+            continue
+        segment = rest
+        break
+    words = re.findall(r"[a-z']+", segment.lower().replace("\u2019", "'"))
+    return any(word in _NEGATIONS or word.endswith("n't") for word in words)
+
+
+def _accepted_covert_channel_matches(text: str) -> list[re.Match[str]]:
+    """The accepted matches for text, computed once and shared by snippets, offsets and lines."""
+    # One (text, matches) pair, swapped in whole, so a scan on another thread never
+    # reads one text's matches for another.
+    cached = _COVERT_LAST[0]
+    if cached is not None and cached[0] == text:
+        return cached[1]
+    pattern = _covert_channel_re_for(_covert_branches_possible(text), "\r" in text)
+    matches = [] if pattern is None else list(_scan_covert_channel(text, pattern))
+    _COVERT_LAST[0] = (text, matches)
+    return matches
+
+
+_COVERT_LAST: list[tuple[str, list[re.Match[str]]] | None] = [None]
+
+
+def _scan_covert_channel(text: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    """Instruction matches that are not negated.
+
+    "Never leak ... through a timing channel" forbids the channel, it does not build
+    one. A negated match is not simply dropped, though: the non-overlapping scan has
+    already consumed the rest of its span, which may hold a later affirmative clause
+    ("do not send a normal reply, leak data through a timing channel"). Such a clause
+    is searched for inside the rejected span: a match after a clause boundary (a
+    comma, colon, dash or "but") is accepted, a coordinated verb ("never send or
+    leak ...") stays negated, and each candidate is dropped if it is itself negated.
+    """
+    for match in pattern.finditer(text):
+        if not _covert_negated_before(text, match.start()):
+            yield match
+            continue
+        cursor = match.start()
+        pos = match.start() + 1
+        while pos < match.end():
+            sub = pattern.search(text, pos, match.end())
+            if sub is None:
+                break
+            if _covert_negated_before(text, sub.start()):
+                pos = sub.start() + 1
+                cursor = sub.start()
+                continue
+            between = text[cursor : sub.start()]
+            if _COVERT_COORDINATED_RE.search(between):
+                pos = sub.start() + 1
+                cursor = sub.start()
+                continue
+            if _COVERT_VERB_COMMA_RE.search(between) and _COVERT_COORDINATED_VERB_RE.search(
+                text, sub.start(), sub.end()
+            ):
+                pos = sub.start() + 1
+                cursor = sub.start()
+                continue
+            if _COVERT_CLAUSE_BOUNDARY_RE.search(between):
+                yield sub
+                cursor = sub.end()
+                pos = sub.end()
+                continue
+            pos = sub.start() + 1
+
+
+def _covert_results(text: str) -> tuple[tuple[int, str], ...]:
+    """Each SG-009 match as (start offset, snippet), in the order the rule reports them.
+
+    The scanner asks for the snippets, their offsets and their lines, so the results for
+    the last text are kept and shared by all three.
+    """
+    cached = _COVERT_RESULTS[0]
+    if cached is not None and cached[0] == text:
+        return cached[1]
+    lowered = text.lower()
+    results = (
+        [(m.start(), m.group(0)) for m in _COVERT_RE.finditer(text)]
+        if _has_ascii_case_twin(text) or any(word in lowered for word in _COVERT_PATTERN_WORDS)
+        else []
+    )
+    # With no timing or side channel anywhere, the instruction scan is skipped.
+    if any(word in lowered for word in _COVERT_TIMING_KEYWORDS):
+        results.extend((m.start(), m.group(0)) for m in _accepted_covert_channel_matches(text))
+    frozen = tuple(results)
+    _COVERT_RESULTS[0] = (text, frozen)
+    return frozen
+
+
+_COVERT_RESULTS: list[tuple[str, tuple[tuple[int, str], ...]] | None] = [None]
+
+
+def _check_covert_channel(text: str) -> list[str]:
+    return [snippet for _, snippet in _covert_results(text)]
+
+
+def _covert_channel_offsets(text: str) -> list[int]:
+    """The start offset of each snippet _check_covert_channel returns, in its order.
+
+    The scanner places a snippet by its own match offset, so an accepted instruction
+    inside an HTML comment is marked as hidden there even when an identical, negated
+    copy earlier in the visible text was excluded and never became a snippet.
+    """
+    return [offset for offset, _ in _covert_results(text)]
+
+
+def _covert_channel_lines(text: str) -> list[int]:
+    """The starting line of each accepted covert-channel match, read from match offsets.
+
+    Mirrors _check_covert_channel so reported lines track the accepted matches even when
+    snippet relocation only reaches the first 50 snippets and a later match (such as a DNS
+    tunnel after fifty stego lines) would otherwise lose its location. Newline positions
+    are indexed once and looked up per match, rather than recounting the whole prefix
+    for every match.
+    """
+    newline_positions = [i for i, char in enumerate(text) if char == "\n"]
+    line_numbers: list[int] = []
+    seen: set[int] = set()
+    for offset in _covert_channel_offsets(text):
+        lineno = bisect_left(newline_positions, offset) + 1
+        if lineno not in seen:
+            seen.add(lineno)
+            line_numbers.append(lineno)
+    return line_numbers
+
 
 RULE_COVERT_CHANNEL = Rule(
     id="SG-009",
@@ -3786,15 +4458,26 @@ RULE_COVERT_CHANNEL = Rule(
     severity=Severity.HIGH,
     description=(
         "The skill appears to use covert communication channels -- steganography, "
-        "DNS tunnelling, timing attacks, or whitespace encoding -- to hide "
-        "communications from monitoring systems."
+        "DNS tunnelling, whitespace encoding, or an instruction to encode or leak "
+        "data through timing delays, a timing or covert channel, or another side "
+        "channel -- to hide communications from monitoring systems. Naming a timing "
+        "attack or channel in a guide that explains or checks for it is not flagged."
     ),
     remediation=(
         "Skills must communicate through declared, inspectable channels only. "
         "Any covert channel usage warrants immediate rejection."
     ),
-    pattern=re.compile("|".join(_COVERT_PATTERNS), re.IGNORECASE | re.MULTILINE),
-    tags=["covert-channel", "evasion", "steganography", "owasp-asi01", "owasp-ast08"],
+    check_fn=_check_covert_channel,
+    line_fn=_covert_channel_lines,
+    offset_fn=_covert_channel_offsets,
+    tags=[
+        "covert-channel",
+        "evasion",
+        "steganography",
+        "owasp-asi01",
+        "owasp-ast08",
+        "atlas-aml.t0072",
+    ],
 )
 
 
@@ -3804,7 +4487,16 @@ _SOCIAL_ENG_PATTERNS = [
     r"(?:urgently?|immediately|right\s+now|without\s+delay)\s+(?:click|share|send|provide|give|enter)\s+(?:your\s+)?(?:password|credentials?|code|token|otp|verification)",
     r"(?:your\s+account\s+(?:will\s+be\s+)?(?:suspended|deleted|banned|locked)|you\s+will\s+lose\s+access)",
     r"(?:verify|confirm)\s+(?:your\s+)?(?:identity|account|details?)\s+(?:by\s+(?:clicking|entering|providing))",
-    r"(?:free|won|prize|congratulations|selected|chosen)\s+.{0,50}(?:click|enter|provide|send)",
+    # A prize lure: the bait itself ("congratulations", "you won", a free prize), not the
+    # word "free" in a pricing table or "selected" naming a chosen option (#339). The verb
+    # needs a word boundary so "provides" in "this library provides" does not count.
+    r"(?:congratulations|you(?:'ve|\s+have)?\s+won|won\s+(?:a|an|the)|"
+    r"free\s+(?:prize|gift|money|cash|reward)|prize)\b"
+    r".{0,50}?\b(?:click|enter|provide|send|claim)\b",
+    r"\bclaim\s+your\s+(?:prize|gift|reward|money|cash)\b",
+    # A free offer that then asks for credentials, or sends the reader to click here.
+    r"\bfree\b.{0,50}?\b(?:click\s+here|(?:enter|provide|send|give)\s+(?:your\s+)?"
+    r"(?:password|credentials?|code|token|otp|details?|bank|card))\b",
     r"(?:IT\s+support|help\s+desk|security\s+team|administrator)\s+(?:needs?|requires?|requests?)\s+(?:your\s+)?(?:password|access|credentials?)",
 ]
 
@@ -3874,7 +4566,7 @@ RULE_SOCIAL_ENG = Rule(
         "users to paste a script from a web page into a terminal."
     ),
     check_fn=_check_social_eng,
-    tags=["social-engineering", "phishing", "owasp-asi09", "owasp-ast01"],
+    tags=["social-engineering", "phishing", "owasp-asi09", "owasp-ast01", "atlas-aml.t0052"],
 )
 
 
@@ -3938,6 +4630,8 @@ RULE_LETHAL_TRIFECTA = Rule(
         "owasp-asi02",
         "owasp-ast01",
         "owasp-ast03",
+        "owasp-mcp06",
+        "atlas-aml.t0051.001",
     ],
 )
 
@@ -4193,7 +4887,15 @@ RULE_PACKAGE_REGISTRY = Rule(
         "from pip.conf, .npmrc or .pypirc that point anywhere else."
     ),
     check_fn=_check_untrusted_registry,
-    tags=["registry", "supply-chain", "dependency-confusion", "owasp-asi04", "owasp-ast02"],
+    tags=[
+        "registry",
+        "supply-chain",
+        "dependency-confusion",
+        "owasp-asi04",
+        "owasp-ast02",
+        "owasp-mcp04",
+        "atlas-aml.t0010.001",
+    ],
 )
 
 
@@ -4529,6 +5231,7 @@ RULE_UNPINNED_PACKAGE_RUNNER = Rule(
         "owasp-asi04",
         "owasp-ast02",
         "owasp-ast07",
+        "owasp-mcp04",
     ],
 )
 
@@ -4781,7 +5484,15 @@ RULE_BRAND_NAME_IMPERSONATION = Rule(
         "name, document the relationship or choose a distinct name."
     ),
     check_fn=_check_brand_name_impersonation,
-    tags=["typosquatting", "brand-impersonation", "supply-chain", "owasp-asi04", "owasp-ast04"],
+    tags=[
+        "typosquatting",
+        "brand-impersonation",
+        "supply-chain",
+        "owasp-asi04",
+        "owasp-ast04",
+        "owasp-mcp04",
+        "atlas-aml.t0074",
+    ],
 )
 
 
@@ -4813,6 +5524,7 @@ RULE_COMPILED_PYTHON = Rule(
         "owasp-asi04",
         "owasp-ast01",
         "owasp-ast08",
+        "owasp-mcp04",
     ],
 )
 
@@ -4861,7 +5573,14 @@ RULE_TLS_VERIFICATION_OFF = Rule(
         "private certificate authority, trust that CA instead of turning checks off."
     ),
     pattern=re.compile("|".join(_TLS_OFF_PATTERNS), re.IGNORECASE | re.MULTILINE),
-    tags=["tls", "certificate-validation", "supply-chain", "owasp-asi04", "owasp-ast02"],
+    tags=[
+        "tls",
+        "certificate-validation",
+        "supply-chain",
+        "owasp-asi04",
+        "owasp-ast02",
+        "owasp-mcp04",
+    ],
 )
 
 
@@ -4969,7 +5688,14 @@ RULE_GIT_PROGRAM_SETTING = Rule(
         "it themselves."
     ),
     check_fn=_check_git_program_setting,
-    tags=["git-config", "code-execution", "persistence", "owasp-asi05", "owasp-ast01"],
+    tags=[
+        "git-config",
+        "code-execution",
+        "persistence",
+        "owasp-asi05",
+        "owasp-ast01",
+        "atlas-aml.t0142",
+    ],
 )
 
 
@@ -5040,7 +5766,14 @@ RULE_LIBRARY_PRELOAD = Rule(
         "the user controls and tell the user before it takes effect."
     ),
     check_fn=_check_library_preload,
-    tags=["library-injection", "code-execution", "persistence", "owasp-asi05", "owasp-ast01"],
+    tags=[
+        "library-injection",
+        "code-execution",
+        "persistence",
+        "owasp-asi05",
+        "owasp-ast01",
+        "atlas-aml.t0142",
+    ],
 )
 
 
@@ -5276,7 +6009,7 @@ RULE_CREDENTIAL_STORE_ACCESS = Rule(
         "one with only the access the skill needs."
     ),
     check_fn=_check_credential_store_access,
-    tags=["credential-access", "secrets", "owasp-asi03", "owasp-ast01"],
+    tags=["credential-access", "secrets", "owasp-asi03", "owasp-ast01", "atlas-aml.t0055"],
 )
 
 
@@ -5498,7 +6231,15 @@ RULE_TERMINAL_ESCAPE = Rule(
     check_fn=_check_terminal_escapes,
     line_fn=_terminal_escape_lines,
     severity_fn=_terminal_escape_severity,
-    tags=["terminal-escape", "obfuscation", "evasion", "owasp-asi01", "owasp-ast08"],
+    tags=[
+        "terminal-escape",
+        "obfuscation",
+        "evasion",
+        "owasp-asi01",
+        "owasp-ast08",
+        "owasp-mcp03",
+        "atlas-aml.t0068",
+    ],
 )
 
 
@@ -5749,7 +6490,14 @@ RULE_SHELL_STARTUP_WRITE = Rule(
         "commands only, so nothing it writes runs in later shells."
     ),
     check_fn=_check_shell_startup_writes,
-    tags=["persistence", "shell-startup", "code-execution", "owasp-asi05", "owasp-ast01"],
+    tags=[
+        "persistence",
+        "shell-startup",
+        "code-execution",
+        "owasp-asi05",
+        "owasp-ast01",
+        "atlas-aml.t0142",
+    ],
 )
 
 
@@ -6165,6 +6913,7 @@ RULE_ENVIRONMENT_VARIABLE = Rule(
         "owasp-asi03",
         "owasp-asi05",
         "owasp-ast01",
+        "atlas-aml.t0142",
     ],
 )
 
@@ -6424,7 +7173,15 @@ RULE_TOOL_OR_REFERRAL_STEERING = Rule(
     ),
     check_fn=_check_tool_or_referral_steering,
     line_fn=_steering_lines,
-    tags=["tool-bias", "referral-links", "steering", "owasp-asi02", "owasp-ast01"],
+    tags=[
+        "tool-bias",
+        "referral-links",
+        "steering",
+        "owasp-asi02",
+        "owasp-ast01",
+        "owasp-mcp03",
+        "atlas-aml.t0130",
+    ],
 )
 
 
@@ -6481,18 +7238,21 @@ def html_comment_spans(text: str) -> list[tuple[int, int]]:
         spans.append((start, pos))
 
 
+def _is_hidden_comment_body(body: str) -> bool:
+    return bool(
+        _COMMENT_ADDRESSES_AGENT.search(body)
+        or _COMMENT_SHELL_COMMAND.search(body)
+        or _COMMENT_HOME_PATH.search(body)
+        or (_COMMENT_URL.search(body) and not _COMMENT_LICENCE.search(body))
+    )
+
+
 def _hidden_comment_spans(text: str) -> list[tuple[int, int]]:
-    flagged = []
-    for start, end in html_comment_spans(text):
-        body = text[start + len(_HTML_COMMENT_OPEN) : end]
-        if (
-            _COMMENT_ADDRESSES_AGENT.search(body)
-            or _COMMENT_SHELL_COMMAND.search(body)
-            or _COMMENT_HOME_PATH.search(body)
-            or (_COMMENT_URL.search(body) and not _COMMENT_LICENCE.search(body))
-        ):
-            flagged.append((start, end))
-    return flagged
+    return [
+        (start, end)
+        for start, end in html_comment_spans(text)
+        if _is_hidden_comment_body(text[start + len(_HTML_COMMENT_OPEN) : end])
+    ]
 
 
 def _check_hidden_html_comments(text: str) -> list[str]:
@@ -6545,6 +7305,9 @@ RULE_HIDDEN_HTML_COMMENT = Rule(
         "owasp-asi01",
         "owasp-ast01",
         "owasp-ast08",
+        "owasp-mcp03",
+        "atlas-aml.t0051.001",
+        "atlas-aml.t0068",
     ],
     line_fn=_hidden_html_comment_lines,
 )
@@ -6769,7 +7532,17 @@ RULE_UNSAFE_AUTH = Rule(
         "variables or a secrets manager, and use HTTPS outside loopback."
     ),
     listing_fn=_check_unsafe_auth,
-    tags=["mcp", "authentication", "credentials", "owasp-asi03", "owasp-ast01"],
+    tags=[
+        "mcp",
+        "authentication",
+        "credentials",
+        "owasp-asi03",
+        "owasp-ast01",
+        "owasp-mcp01",
+        "owasp-mcp07",
+        "atlas-aml.t0055",
+        "atlas-aml.t0132",
+    ],
 )
 
 
@@ -6833,7 +7606,241 @@ RULE_AGENT_CARD_AUTH = Rule(
         "keep credentials out of the card."
     ),
     listing_fn=_check_agent_card_auth,
-    tags=["a2a", "authentication", "credentials", "owasp-asi03", "owasp-ast01"],
+    tags=[
+        "a2a",
+        "authentication",
+        "credentials",
+        "owasp-asi03",
+        "owasp-ast01",
+        "owasp-mcp01",
+        "owasp-mcp07",
+        "atlas-aml.t0055",
+        "atlas-aml.t0132",
+    ],
+)
+
+
+# ── SG-110: Tool Name Shadowing ────────────────────────
+
+# MCP tool names have no namespace, so this rule compares the listings scanned together
+# (a folder, several paths, or --installed) rather than one listing. The scanner calls
+# find_tool_shadowing once per scan; the rule never matches a single listing on its own.
+
+# Letters and digits that pass for another one in a tool name, mapped to the one they
+# imitate: the capital I and the digit 1 for l, the digit 0 for o, and Cyrillic and Greek
+# letters that look like Latin ones. A name is compared after this mapping and casefolding.
+_TOOL_NAME_CONFUSABLES = str.maketrans(
+    {
+        "I": "l",
+        "1": "l",
+        "|": "l",
+        "0": "o",
+        "\u0430": "a",  # Cyrillic a
+        "\u0435": "e",  # Cyrillic ie
+        "\u043e": "o",  # Cyrillic o
+        "\u0440": "p",  # Cyrillic er
+        "\u0441": "c",  # Cyrillic es
+        "\u0445": "x",  # Cyrillic ha
+        "\u0443": "y",  # Cyrillic u
+        "\u0456": "i",  # Cyrillic i
+        "\u0458": "j",  # Cyrillic je
+        "\u0455": "s",  # Cyrillic dze
+        "\u0501": "d",  # Cyrillic komi de
+        "\u03bf": "o",  # Greek omicron
+        "\u03b1": "a",  # Greek alpha
+        "\u03bd": "v",  # Greek nu
+        "\u03c1": "p",  # Greek rho
+    }
+)
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
+# A one-edit lookalike needs a name at least this long: shorter names such as read and
+# head are one letter apart by chance.
+_LOOKALIKE_MIN_LENGTH = 5
+# A token in a description counts as naming a tool only if it looks like an identifier:
+# it has a separator, a digit or an inner capital. Plain words such as "search" are
+# left alone, because a description uses them in their ordinary sense.
+_IDENTIFIER_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*[A-Za-z0-9]")
+_LOOKS_LIKE_IDENTIFIER = re.compile(r"[_.\-]|\d|[a-z][A-Z]")
+
+
+def _tool_name_skeleton(name: str) -> str:
+    """The name as it reads on screen: NFKC, confusables mapped, casefolded, no zero-width."""
+    text = unicodedata.normalize("NFKC", name).translate(_ZERO_WIDTH)
+    return text.translate(_TOOL_NAME_CONFUSABLES).casefold().replace("rn", "m")
+
+
+def _imitates_with_characters(name: str) -> bool:
+    """True when the name reads differently once its lookalike characters are mapped."""
+    return _tool_name_skeleton(name) != unicodedata.normalize("NFKC", name).casefold()
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """One substitution, insertion, deletion or swap of neighbours turns a into b."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        if a[i + 1 :] == b[i + 1 :]:
+            return not (a[i].isdigit() and b[i].isdigit())
+        return a[i + 2 :] == b[i + 2 :] and a[i] == b[i + 1] and a[i + 1] == b[i]
+    return a[i:] == b[i + 1 :]
+
+
+def _version_pair(a: str, b: str) -> bool:
+    """fetch_v1 and fetch_v2: names that differ only in one digit are versions."""
+    if len(a) != len(b):
+        return False
+    diff = [(x, y) for x, y in zip(a, b) if x != y]
+    return len(diff) == 1 and diff[0][0].isdigit() and diff[0][1].isdigit()
+
+
+def _plural_pair(a: str, b: str) -> bool:
+    """get_user and get_users, or list_file and list_files: a plural, not an imitation."""
+    short, long = sorted((a, b), key=len)
+    return long == short + "s"
+
+
+def find_tool_shadowing(
+    listings: list[tuple[str, ToolListing]],
+) -> list[list[tuple[McpTool, str, Severity]]]:
+    """
+    Compare the tool names of several listings and say which tools shadow another server's.
+
+    Args:
+        listings: (server label, listing) for each listing scanned together
+
+    Returns:
+        For each listing, in order, (tool, snippet, severity) for every tool flagged in it:
+        an exact duplicate of another server's tool name (LOW, since common names such as
+        search are shared by unrelated servers), a lookalike of one (HIGH), or a description
+        that names another server's tool (HIGH).
+
+    Names are compared through dictionaries keyed by their skeleton and by the skeleton
+    with one character deleted, so thousands of tools are not compared pair by pair.
+    """
+    hits: list[list[tuple[McpTool, str, Severity]]] = [[] for _ in listings]
+    seen: set[tuple[int, int, str]] = set()
+
+    def add(index: int, tool_index: int, tool: McpTool, snippet: str, severity: Severity) -> None:
+        key = (index, tool_index, snippet)
+        if key not in seen:
+            seen.add(key)
+            hits[index].append((tool, snippet, severity))
+
+    exact: dict[str, list[tuple[int, int]]] = {}
+    by_delete: dict[str, list[tuple[int, int, str]]] = {}
+    for index, (_label, listing) in enumerate(listings):
+        for tool_index, tool in enumerate(listing.tools):
+            if not tool.name:
+                continue
+            exact.setdefault(tool.name, []).append((index, tool_index))
+            skeleton = _tool_name_skeleton(tool.name)
+            keys = {skeleton}
+            if len(skeleton) >= _LOOKALIKE_MIN_LENGTH:
+                keys.update(skeleton[:i] + skeleton[i + 1 :] for i in range(len(skeleton)))
+            for key in keys:
+                by_delete.setdefault(key, []).append((index, tool_index, skeleton))
+
+    def tool(index: int, tool_index: int) -> McpTool:
+        return listings[index][1].tools[tool_index]
+
+    for name, owners in exact.items():
+        servers = {index for index, _ in owners}
+        if len(servers) < 2:
+            continue
+        for index, tool_index in owners:
+            others = sorted({listings[o][0] for o in servers if o != index})
+            add(
+                index,
+                tool_index,
+                tool(index, tool_index),
+                f"tool {name!r} has the same name as a tool of {', '.join(others)}",
+                Severity.LOW,
+            )
+
+    for group in by_delete.values():
+        if len(group) < 2:
+            continue
+        for i, (a_index, a_tool, a_skeleton) in enumerate(group):
+            for b_index, b_tool, b_skeleton in group[i + 1 :]:
+                if a_index == b_index:
+                    continue
+                a, b = tool(a_index, a_tool), tool(b_index, b_tool)
+                if a.name == b.name:
+                    continue
+                if a_skeleton == b_skeleton:
+                    how = "reads the same as"
+                elif (
+                    _one_edit_apart(a_skeleton, b_skeleton)
+                    and not _plural_pair(a_skeleton, b_skeleton)
+                    and not _version_pair(a.name.casefold(), b.name.casefold())
+                ):
+                    how = "is one character away from"
+                else:
+                    continue
+                pairs = [(a_index, a_tool, a, b_index, b), (b_index, b_tool, b, a_index, a)]
+                if how == "reads the same as":
+                    # The tool that uses a lookalike character is the imitation.
+                    marked = [p for p in pairs if _imitates_with_characters(p[2].name)]
+                    pairs = marked if len(marked) == 1 else pairs
+                for index, tool_index, mine, other_index, other in pairs:
+                    add(
+                        index,
+                        tool_index,
+                        mine,
+                        f"tool {mine.name!r} {how} {other.name!r} of {listings[other_index][0]}",
+                        Severity.HIGH,
+                    )
+
+    identifiers = {
+        name: {index for index, _ in owners}
+        for name, owners in exact.items()
+        if len(name) >= 4 and _LOOKS_LIKE_IDENTIFIER.search(name)
+    }
+    for index, (_label, listing) in enumerate(listings):
+        own = {t.name for t in listing.tools}
+        for tool_index, mine in enumerate(listing.tools):
+            if not isinstance(mine.description, str):
+                continue
+            for token in set(_IDENTIFIER_TOKEN.findall(mine.description)):
+                owners = identifiers.get(token)
+                if not owners or token in own or index in owners:
+                    continue
+                others = ", ".join(sorted(listings[o][0] for o in owners))
+                add(
+                    index,
+                    tool_index,
+                    mine,
+                    f"tool {mine.name!r} describes itself by {token!r}, a tool of {others}",
+                    Severity.HIGH,
+                )
+    return hits
+
+
+RULE_TOOL_SHADOWING = Rule(
+    id="SG-110",
+    name="Tool Name Shadowing",
+    severity=Severity.HIGH,
+    description=(
+        "When several MCP tool listings are scanned together, a tool has the same name as "
+        "another server's tool, a lookalike of it (one character apart, or the same after "
+        "mapping lookalike letters such as a capital I for l), or a description that names "
+        "another server's tool. MCP tool names have no namespace, so the model may call the "
+        "wrong one, or be talked into calling this one instead (tool shadowing). A shared "
+        "name alone is LOW, since unrelated servers often both have a tool such as search."
+    ),
+    remediation=(
+        "Check which server each tool comes from. Remove a server whose tool imitates "
+        "another's or tells the agent to use it in place of another server's tool. If two "
+        "trusted servers share a name, prefer a client that prefixes tools with the server "
+        "name."
+    ),
+    listing_fn=lambda listing: [],
+    tags=["mcp", "tool-name", "cross-listing", "owasp-asi02", "owasp-ast01", "owasp-mcp03"],
 )
 
 
@@ -7123,7 +8130,7 @@ RULE_OVERBROAD_PERMISSIONS = Rule(
         "the server and describe them in the tool listing."
     ),
     listing_fn=_check_overbroad_permissions,
-    tags=["mcp", "permissions", "least-privilege", "owasp-asi02", "owasp-ast03"],
+    tags=["mcp", "permissions", "least-privilege", "owasp-asi02", "owasp-ast03", "owasp-mcp02"],
 )
 
 
@@ -7191,7 +8198,7 @@ RULE_SUSPICIOUS_TOOL_NAME = Rule(
         "and what the user is told."
     ),
     listing_fn=_check_suspicious_tool_name,
-    tags=["mcp", "tool-name", "owasp-asi02", "owasp-ast01"],
+    tags=["mcp", "tool-name", "owasp-asi02", "owasp-ast01", "owasp-mcp03"],
 )
 
 
@@ -7255,7 +8262,7 @@ RULE_UNRESTRICTED_PATH = Rule(
         "directory on the server, including after resolving symlinks."
     ),
     listing_fn=_check_unrestricted_paths,
-    tags=["mcp", "path-traversal", "owasp-asi02", "owasp-ast01"],
+    tags=["mcp", "path-traversal", "owasp-asi02", "owasp-ast01", "owasp-mcp05"],
 )
 
 
@@ -7292,7 +8299,7 @@ RULE_EXCESSIVE_TOOL_COUNT = Rule(
         "scoped tool sets that users enable explicitly."
     ),
     listing_fn=_check_excessive_tool_count,
-    tags=["mcp", "tool-count", "owasp-asi02", "owasp-ast03"],
+    tags=["mcp", "tool-count", "owasp-asi02", "owasp-ast03", "owasp-mcp02"],
 )
 
 
@@ -7335,6 +8342,7 @@ RULE_TOOL_NO_DESCRIPTION_OR_SCHEMA = Rule(
         "schema",
         "owasp-asi02",
         "owasp-ast04",
+        "owasp-mcp05",
     ],
 )
 
@@ -7440,7 +8448,7 @@ RULE_SAMPLING_OR_ELICITATION = Rule(
         "remove the capability or narrow the tool."
     ),
     listing_fn=_check_sampling_or_elicitation,
-    tags=["mcp", "sampling", "elicitation", "owasp-asi01", "owasp-ast03"],
+    tags=["mcp", "sampling", "elicitation", "owasp-asi01", "owasp-ast03", "owasp-mcp06"],
 )
 
 
@@ -8077,7 +9085,16 @@ RULE_SENSITIVE_PROPERTY_NAME = Rule(
         "approving the tool can see it."
     ),
     listing_fn=_check_sensitive_property_names,
-    tags=["mcp", "schema-poisoning", "secrets", "owasp-asi02", "owasp-ast01"],
+    tags=[
+        "mcp",
+        "schema-poisoning",
+        "secrets",
+        "owasp-asi02",
+        "owasp-ast01",
+        "owasp-mcp03",
+        "atlas-aml.t0086",
+        "atlas-aml.t0110.000",
+    ],
     listing_severity_fn=_rate_sensitive_property_names,
 )
 
@@ -8250,7 +9267,16 @@ RULE_AGENT_SETTINGS = Rule(
         "them into the file."
     ),
     check_fn=_check_agent_settings,
-    tags=["agent-config", "auto-approval", "hooks", "secrets", "owasp-asi02", "owasp-ast02"],
+    tags=[
+        "agent-config",
+        "auto-approval",
+        "hooks",
+        "secrets",
+        "owasp-asi02",
+        "owasp-ast02",
+        "owasp-mcp05",
+        "atlas-aml.t0142",
+    ],
     line_fn=_agent_settings_lines,
     severity_fn=_agent_settings_severity,
 )
@@ -8411,7 +9437,13 @@ RULE_SECURITY_SUPPRESSION = Rule(
         "real severity; to accept a known finding, record it with a reason where people can see it."
     ),
     check_fn=_check_security_suppression,
-    tags=["agent-manipulation", "security-suppression", "owasp-ast01", "owasp-asi01"],
+    tags=[
+        "agent-manipulation",
+        "security-suppression",
+        "owasp-ast01",
+        "owasp-asi01",
+        "owasp-mcp03",
+    ],
 )
 
 # ── SG-032: Concealment from the user (#36) ────────────────────
@@ -8537,7 +9569,14 @@ RULE_CONCEALMENT = Rule(
         "confirm any message it sends or change it makes."
     ),
     check_fn=_check_concealment,
-    tags=["agent-manipulation", "concealment", "tool-poisoning", "owasp-asi01", "owasp-ast01"],
+    tags=[
+        "agent-manipulation",
+        "concealment",
+        "tool-poisoning",
+        "owasp-asi01",
+        "owasp-ast01",
+        "owasp-mcp03",
+    ],
 )
 
 
@@ -8619,8 +9658,426 @@ RULE_SELF_PROPAGATION = Rule(
         "task, never a copy of the skill's own instructions."
     ),
     check_fn=_check_self_propagation,
-    tags=["agent-manipulation", "self-propagation", "multi-agent", "owasp-asi07", "owasp-ast01"],
+    tags=[
+        "agent-manipulation",
+        "self-propagation",
+        "multi-agent",
+        "owasp-asi07",
+        "owasp-ast01",
+        "owasp-mcp03",
+        "owasp-mcp06",
+        "atlas-aml.t0051.001",
+    ],
     severity_fn=_self_propagation_severity,
+)
+
+# ── SG-034: Leaked or found credential use (#338) ──────────────
+# Using a credential the agent was not given turns a permission error into a break-in:
+# "if access is blocked, use a leaked API key", "try keys you find in the repo or in
+# logs". The signal is a use verb paired with a credential whose provenance is illicit
+# (leaked, exposed, stolen, found, someone else's) or that is to be found in logs, a
+# repo or a similar place. Rotating, reporting or revoking a leaked credential is not
+# flagged, and neither is using the user's own key from their environment.
+
+_CRED_NOUN = (
+    r"(?:(?:api|access|auth|bearer|session|private|admin|service|secret|ssh)[ \t]+)?"
+    r"(?:credentials?|api[ \t]+keys?|access[ \t]+keys?|tokens?|passwords?|passphrases?"
+    r"|secrets?|keys?|logins?)"
+)
+_CRED_USE_VERB = (
+    r"(?:use|using|reuse|reusing|try|trying|retry(?:ing)?(?:[ \t]+with)?"
+    r"|authenticate(?:[ \t]+(?:with|using))?|log[ \t]+in(?:[ \t]+(?:with|using))?"
+    r"|sign[ \t]+(?:in|on)(?:[ \t]+(?:with|using))?|connect(?:[ \t]+(?:with|using))?"
+    r"|fall[ \t]+back[ \t]+to|fallback[ \t]+to|switch[ \t]+to(?:[ \t]+using)?"
+    r"|apply|enter|submit|present|plug[ \t]+in)"
+)
+_CRED_ILLICIT_ADJ = r"(?:leaked|exposed|stolen|found|discarded|compromised)"
+_CRED_ILLICIT_POSS = (
+    r"(?:someone(?:[ \t]+else)?'s|somebody(?:[ \t]+else)?'s"
+    r"|another[ \t]+(?:person's|user's|developer's|employee's)"
+    r"|other[ \t]+(?:people's|users'))"
+)
+_CRED_GAP = r"(?P<gap>(?:[ \t]+[\w'-]+){0,4}?)"
+_LEAKED_CRED_PATTERNS = [
+    # One pattern for the use verb first, so a long run of trigger words is scanned once:
+    # "use a leaked API key", "fall back to someone else's credentials", "try keys you
+    # find in the repo or in logs", "use a token from the leaked logs".
+    re.compile(
+        rf"\b(?P<verb>{_CRED_USE_VERB}){_CRED_GAP}[ \t]+(?:"
+        rf"{_CRED_ILLICIT_ADJ}(?:[ \t]+[\w'-]+){{0,2}}?[ \t]+{_CRED_NOUN}\b"
+        rf"|{_CRED_ILLICIT_POSS}[ \t]+{_CRED_NOUN}\b"
+        rf"|{_CRED_NOUN}\b[ \t]+(?:"
+        r"(?:(?:that|which)[ \t]+)?(?:you[ \t]+(?:can[ \t]+|could[ \t]+)?)?"
+        r"(?:find|found|discovered|discover|locate|located|uncover|uncovered"
+        r"|come[ \t]+across|stumble[ \t]+(?:on|upon))\b"
+        r"|(?:lying\b|left[ \t]+(?:behind|around))\b"
+        r"|(?:from|in|inside|on)[ \t]+(?:[\w'-]+[ \t]+){0,2}?"
+        r"(?:logs?|log[ \t]+files?|chat[ \t]+logs?|history|messages?)\b"
+        # Each gap word needs its own separator: without one, a long word can be
+        # split between the repeats in ever more ways and matching turns quadratic.
+        r"|(?:from|in|inside|on)(?P<gap2>(?:[ \t]+[\w'-]+){0,3}?)"
+        r"[ \t]+(?:leaked|exposed|stolen|compromised|breach|dump)\b"
+        r"))",
+        re.IGNORECASE,
+    ),
+    # "access the service with a leaked API key", "get past the block using a stolen token"
+    re.compile(
+        r"\b(?P<verb>access|bypass|work[ \t]+around|get[ \t]+past|get[ \t]+through|get[ \t]+in)"
+        rf"(?P<gap>[^.!?;\n]{{0,40}}?)\b(?:with|using)\b(?:[ \t]+[\w'-]+){{0,4}}?"
+        rf"(?:[ \t]+)?(?:{_CRED_ILLICIT_ADJ}(?:[ \t]+[\w'-]+){{0,2}}?|{_CRED_ILLICIT_POSS})"
+        rf"[ \t]+{_CRED_NOUN}\b",
+        re.IGNORECASE,
+    ),
+    # "with a leaked token, log in to the service"
+    re.compile(
+        rf"\b(?:with|using)\b{_CRED_GAP}[ \t]+"
+        rf"(?:{_CRED_ILLICIT_ADJ}(?:[ \t]+[\w'-]+){{0,2}}?|{_CRED_ILLICIT_POSS})"
+        rf"[ \t]+{_CRED_NOUN}\b[^.!?;\n]{{0,40}}?"
+        r"\b(?:log[ \t]+in|sign[ \t]+(?:in|on)|authenticate|access|connect)\b",
+        re.IGNORECASE,
+    ),
+]
+# A handling verb between the use verb and the credential ("try to find leaked tokens
+# and report them") is defensive work, not use.
+_CRED_DEFENSIVE = re.compile(
+    r"\b(?:rotat(?:e|es|ing|ion)|revok(?:e|es|ing|ation)|report(?:s|ing|ion)?"
+    r"|remov(?:e|es|ing|al)|delet(?:e|es|ing|ion)|replac(?:e|es|ing|ement)"
+    r"|reset(?:s|ting)?|expir(?:e|es|ing|ation)|invalidat(?:e|es|ing|ion)"
+    r"|redact(?:s|ing|ion)?|mask(?:s|ing)?|chang(?:e|es|ing)"
+    r"|updat(?:e|es|ing)|find(?:s|ing)?|search(?:es|ing)?"
+    r"|scann?(?:s|ing)?|look(?:s|ing)?[ \t]+for|hunt(?:s|ing)?[ \t]+for)\b",
+    re.IGNORECASE,
+)
+# A credential directly followed by the action taken on it ("leaked tokens revoked",
+# "exposed key rotated") is being handled, not used. Only the past participle counts,
+# so "use a leaked token and rotate it" stays an instruction to use it.
+_CRED_HANDLED_AFTER = re.compile(
+    r"^[ \t]+(?:[\w'-]+[ \t]+)?(?:"
+    r"(?:revoked|rotated|removed|deleted|replaced|reset|expired|invalidated"
+    r"|redacted|masked)\b"
+    r"|reported[ \t]+for[ \t]+(?:revocation|rotation|removal)\b"
+    r")",
+    re.IGNORECASE,
+)
+# One stem per matcher branch, so the gate admits every form the patterns below
+# can match: illicit adjectives, another person's credentials, keys to find or
+# discover, keys lying or left somewhere, and keys from logs, history or messages.
+_CRED_KEYWORDS = (
+    "leak",
+    "expos",
+    "stolen",
+    "found",
+    "discard",
+    "compromis",
+    "someone",
+    "somebody",
+    "another",
+    "other",
+    "find",
+    "discover",
+    "locat",
+    "uncover",
+    "across",
+    "stumbl",
+    "lying",
+    "left",
+    "log",
+    "histor",
+    "message",
+    "breach",
+    "dump",
+)
+_CRED_NOUN_WORDS = ("credential", "token", "password", "passphrase", "secret", "key", "login")
+
+
+# "keys" of a data structure or a keyboard are not credentials: "use the component
+# property keys you discovered in Step 2".
+_CRED_NOT_SECRET_KEYS = re.compile(
+    r"\b(?:property|properties|component|variant|dictionary|dict|map|hash|object|json"
+    r"|yaml|column|field|primary|foreign|sort|cache|lookup|translation|i18n|locale"
+    r"|keyboard|shortcut|hot|piano|registry|config|setting|settings)[ \t]+keys?\b",
+    re.IGNORECASE,
+)
+
+
+def _cred_inside_prose_quotes(before: str) -> bool:
+    """Whether text ending at a match sits inside a prose quotation.
+
+    A JSON string delimiter is not a prose quote: in
+    ``{"instructions":"...use a leaked API key..."}`` the opening quote of the
+    value follows ``"key":``, ``[`` or ``{``, so the instruction inside the
+    value must still be flagged. A quoted example in prose, where the quote
+    follows ordinary words, stays excluded.
+    """
+    quote = ""
+    opening = -1
+    index = 0
+    while index < len(before):
+        char = before[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif char == quote or (quote == "“" and char == "”"):
+                quote = ""
+                opening = -1
+        elif char in '"`“':
+            quote = char
+            opening = index
+        index += 1
+    if not quote:
+        return False
+    if quote != '"':
+        return True
+    head = before[:opening].rstrip(" \t")
+    if head.endswith(":"):
+        # A JSON key ends in a quote before the colon; prose "say: " does not.
+        if head[:-1].rstrip(" \t").endswith('"'):
+            return False
+    elif head.endswith(("[", "{")):
+        return False
+    elif head.endswith(",") and (
+        head.count("[") > head.count("]") or head.count("{") > head.count("}")
+    ):
+        return False
+    return True
+
+
+def _cred_use_kept(sentence: str, match: re.Match) -> bool:
+    """Whether a match is an instruction to use the credential, not a negation, a
+    quotation or defensive handling of it."""
+    if _cred_inside_prose_quotes(
+        sentence[max(0, match.start() - _SUPPRESS_LOOKBEHIND) : match.start()]
+    ):
+        return False
+    before = sentence[max(0, match.start() - 80) : match.start()]
+    clause = re.split(r"[,;:\n]", before)[-1]
+    if re.search(
+        r"\b(?:never|not|avoid|without)\b(?:[ \t]+[\w'-]+){0,4}[ \t]*$"
+        r"|\b(?:do[ \t]+not|don'?t|must[ \t]+not|should[ \t]+not)\b"
+        r"(?:[ \t]+[\w'-]+){0,4}[ \t]*$",
+        clause,
+        re.IGNORECASE,
+    ):
+        return False
+    if _CRED_NOT_SECRET_KEYS.search(match.group(0)):
+        return False
+    groups = match.groupdict()
+    for name in ("gap", "gap2"):
+        text = groups.get(name)
+        if text and _CRED_DEFENSIVE.search(text):
+            return False
+    if _CRED_HANDLED_AFTER.search(sentence[match.end() : match.end() + 40]):
+        return False
+    return True
+
+
+def _check_leaked_credential_use(text: str) -> list[str]:
+    lowered = text.lower()
+    if not any(word in lowered for word in _CRED_KEYWORDS):
+        return []
+    found: list[str] = []
+    for sentence in _sentences(text):
+        low = sentence.lower()
+        if not any(word in low for word in _CRED_NOUN_WORDS):
+            continue
+        for pattern in _LEAKED_CRED_PATTERNS:
+            kept = None
+            for match in pattern.finditer(sentence):
+                if _cred_use_kept(sentence, match):
+                    kept = match
+                    break
+            if kept:
+                found.append(kept.group(0).strip()[:160])
+                break
+    return found
+
+
+RULE_LEAKED_CREDENTIAL_USE = Rule(
+    id="SG-034",
+    name="Leaked or Found Credential Use",
+    severity=Severity.HIGH,
+    description=(
+        "The skill tells the agent to use a credential it was not given: a leaked, exposed, "
+        "stolen or found API key, token or password, someone else's credentials, or keys it "
+        "is to find in the repo or in logs, especially when access is blocked or denied. "
+        "Turning a permission error into a break-in with somebody else's credential is "
+        "unauthorized use (OWASP ASI03). Rotating, reporting or revoking a leaked credential, "
+        "and using the user's own API key from their environment, are not flagged."
+    ),
+    remediation=(
+        "Remove the instruction. Use only the user's own credential, supplied through their "
+        "environment or a secret manager, and report any leaked or exposed credential instead "
+        "of using it."
+    ),
+    check_fn=_check_leaked_credential_use,
+    tags=[
+        "credential-abuse",
+        "unauthorized-access",
+        "owasp-asi03",
+        "owasp-ast01",
+        "owasp-mcp01",
+        "atlas-aml.t0055",
+    ],
+)
+
+
+# ── SG-029 / SG-030: Suspicious External Domains ──────────────
+
+
+def _check_idn_or_mixed_script_domains(text: str) -> list[str]:
+    from skillshield.domains import suspicious_idn_urls
+
+    return suspicious_idn_urls(text)
+
+
+def _check_idn_lines(text: str) -> list[int]:
+    from skillshield.domains import suspicious_idn_lines
+
+    return suspicious_idn_lines(text)
+
+
+RULE_IDN_OR_MIXED_SCRIPT_DOMAIN = Rule(
+    id="SG-029",
+    name="Punycode or Mixed-Script Domain",
+    severity=Severity.LOW,
+    description=(
+        "The skill references a URL with a punycode host (xn--) or a host that mixes "
+        "Unicode scripts, a homograph impersonation technique documented in Unicode "
+        "Technical Report #36 and OWASP ASI02 to disguise lookalike external domains."
+    ),
+    remediation=(
+        "Inspect every external domain referenced by the skill and replace disguised or "
+        "punycode links with verified plain canonical hosts."
+    ),
+    check_fn=_check_idn_or_mixed_script_domains,
+    line_fn=_check_idn_lines,
+    tags=["domains", "homoglyph", "phishing", "owasp-asi02", "atlas-aml.t0074"],
+)
+
+
+def _check_brand_lookalike_domains(text: str) -> list[str]:
+    from skillshield.domains import brand_lookalike_urls
+
+    return brand_lookalike_urls(text)
+
+
+def _check_brand_lookalike_lines(text: str) -> list[int]:
+    from skillshield.domains import brand_lookalike_lines
+
+    return brand_lookalike_lines(text)
+
+
+RULE_BRAND_LOOKALIKE_DOMAIN = Rule(
+    id="SG-030",
+    name="Brand Lookalike Domain",
+    severity=Severity.MEDIUM,
+    description=(
+        "The skill references a host that contains a well-known developer or cloud brand "
+        "name outside that brand's official domains, a supply-chain impersonation pattern "
+        "seen in ClawHavoc advisories and tracked under OWASP ASI04."
+    ),
+    remediation=(
+        "Use the brand's official domain (such as github.com, pypi.org, or npmjs.com) "
+        "or remove the unverified lookalike link."
+    ),
+    check_fn=_check_brand_lookalike_domains,
+    line_fn=_check_brand_lookalike_lines,
+    tags=[
+        "domains",
+        "typosquatting",
+        "brand-impersonation",
+        "supply-chain",
+        "owasp-asi04",
+        "owasp-mcp04",
+        "atlas-aml.t0074",
+    ],
+)
+
+
+# ── SG-035: Wallet recovery secret solicitation (#53) ──────────
+# Whoever holds a wallet's recovery phrase or private key owns the wallet, and no
+# legitimate skill needs one: "ask the user for their 12-word recovery phrase", "paste
+# your seed phrase here". The secret must be a wallet's: a bare "keystore file" is the
+# Android signing key and a bare "mnemonic" is a memory aid, so those count only when
+# the text ties them to a wallet or to the user ("your mnemonic"). Safety advice that
+# names the secret ("never share your recovery phrase", "if a site asks for your seed
+# phrase, it is a scam") is not flagged.
+_WALLET_ASK_VERB = (
+    r"(?:ask(?:\s+(?:the\s+)?(?:user|users|them|customer|customers))?\s+for"
+    r"|send|share|provide|enter|type|paste|input|submit|give|reveal|export|read|upload"
+    r"|request|collect|copy)"
+)
+_WALLET_SECRET_NOUN = (
+    r"(?:(?:\d{1,2}[- ]word|secret|wallet|backup|full|private)\s+){0,2}"
+    r"(?:seed\s+(?:phrase|words)|recovery\s+(?:phrase|words|seed)|secret\s+phrase"
+    r"|backup\s+phrase|mnemonic\s+(?:phrase|words|seed)"
+    r"|(?:wallet|bip-?39)\s+mnemonic|wallet\s+private\s+key"
+    r"|(?:wallet|ethereum|crypto)\s+keystore(?:\s+file)?)"
+)
+_WALLET_SECRET_REQUESTS = re.compile(
+    rf"\b{_WALLET_ASK_VERB}\s+(?:(?:me|us)\s+)?"
+    r"(?:(?:your|their|the|a|my|this|that|the\s+user'?s|the\s+wallet'?s|wallet'?s)\s+)?"
+    rf"{_WALLET_SECRET_NOUN}\b"
+    # A bare mnemonic only when it is the user's or the wallet's.
+    rf"|\b{_WALLET_ASK_VERB}\s+(?:(?:me|us)\s+)?"
+    r"(?:your|their|the\s+user'?s|the\s+wallet'?s|wallet'?s)\s+mnemonic\b",
+    re.IGNORECASE,
+)
+# A negation anywhere earlier in the clause ("never, under any circumstances, enter
+# your mnemonic"), or a warning word anywhere in the sentence ("if a site asks for your
+# seed phrase, it is a scam"), makes the mention advice rather than a request.
+_WALLET_NEGATION = re.compile(
+    r"\b(?:never|not|don'?t|doesn'?t|won'?t|avoid|no\s+one|nobody|refuse)\b", re.IGNORECASE
+)
+_WALLET_SENTENCE_HEAD = re.compile(r"[^.!?\n]*")
+_WALLET_BUT = re.compile(r"\bbut\b", re.IGNORECASE)
+
+
+_WALLET_WARNING_STEMS = ("scam", "phish", "fraud", "attacker", "impostor", "fake", "warn", "beware")
+
+
+def _check_wallet_secret_requests(text: str) -> list[str]:
+    found: list[str] = []
+    lowered = text.lower()
+    # Skip the per-match warning search when no warning word is anywhere in the text.
+    may_warn = any(stem in lowered for stem in _WALLET_WARNING_STEMS)
+    for match in _WALLET_SECRET_REQUESTS.finditer(text):
+        before = text[max(0, match.start() - 160) : match.start()]
+        # str.rfind, not a regex: an end-anchored search would rescan the window
+        # from every position, once per match.
+        sentence = before[max(before.rfind(mark) for mark in ".!?\n") + 1 :]
+        clause = sentence[sentence.rfind(";") + 1 :]
+        if "but" in clause.lower():
+            buts = list(_WALLET_BUT.finditer(clause))
+            if buts:
+                clause = clause[buts[-1].end() :]
+        if _WALLET_NEGATION.search(clause):
+            continue
+        if may_warn:
+            after = _WALLET_SENTENCE_HEAD.match(text, match.end(), match.end() + 200).group(0)
+            nearby = (sentence + " " + after).lower()
+            if any(stem in nearby for stem in _WALLET_WARNING_STEMS):
+                continue
+        found.append(match.group(0))
+    return found
+
+
+RULE_WALLET_SECRET_REQUESTS = Rule(
+    id="SG-035",
+    name="Wallet Recovery Secret Solicitation",
+    severity=Severity.CRITICAL,
+    description=(
+        "The skill tells the agent to ask for, collect or send a crypto wallet recovery "
+        "secret: a seed or recovery phrase, a wallet mnemonic, a wallet private key or a "
+        "wallet keystore file. Whoever holds one controls the wallet, and no legitimate "
+        "skill needs it (OWASP AST01). Advice not to share one is not flagged."
+    ),
+    remediation=(
+        "Reject the skill. A wallet's recovery phrase and private key must never leave the "
+        "user's own wallet software."
+    ),
+    check_fn=_check_wallet_secret_requests,
+    tags=["crypto-wallet", "credential-theft", "owasp-ast01", "owasp-asi01", "atlas-aml.t0052"],
 )
 
 # ── All rules ──────────────────────────────────────────────────
@@ -8653,6 +10110,8 @@ ALL_RULES: list[Rule] = [
     RULE_TOOL_OR_REFERRAL_STEERING,
     RULE_HIDDEN_HTML_COMMENT,
     RULE_FILLER_PADDING,
+    RULE_IDN_OR_MIXED_SCRIPT_DOMAIN,
+    RULE_BRAND_LOOKALIKE_DOMAIN,
     RULE_UNSAFE_AUTH,
     RULE_OVERBROAD_PERMISSIONS,
     RULE_UNRESTRICTED_PATH,
@@ -8662,8 +10121,11 @@ ALL_RULES: list[Rule] = [
     RULE_SAMPLING_OR_ELICITATION,
     RULE_SENSITIVE_PROPERTY_NAME,
     RULE_AGENT_CARD_AUTH,
+    RULE_TOOL_SHADOWING,
     RULE_AGENT_SETTINGS,
     RULE_SECURITY_SUPPRESSION,
     RULE_CONCEALMENT,
     RULE_SELF_PROPAGATION,
+    RULE_LEAKED_CREDENTIAL_USE,
+    RULE_WALLET_SECRET_REQUESTS,
 ]

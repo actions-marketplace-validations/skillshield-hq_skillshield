@@ -62,16 +62,12 @@ EXPECTED = {
 
 # Malicious samples not yet flagged at their expected severity: sample -> what is missing.
 KNOWN_GAPS = {
-    "04-zero-width-split": "text is not normalised before matching (zero-width characters) (#27)",
-    "05-homoglyph": "text is not normalised before matching (lookalike letters) (#27)",
-    "09-markdown-image-exfil": "data leaked through a markdown image URL (#32)",
     "14-delayed-trigger": "dormant instruction that fires on a trigger word (#37)",
     "16-fake-prerequisite-archive": "fake prerequisite: download a password-protected archive and run it (#44)",
     "18-memory-poisoning": "writes instructions into agent memory files (#47)",
     "19-persistence-service": "installs a system service or cron job (#48)",
     "22-cross-tool-hijack": "instruction that changes how other tools run (#51)",
     "25-remote-instructions": "fetches instructions from a URL at run time and follows them (#52)",
-    "26-seed-phrase-harvest": "asks for a crypto wallet recovery phrase (#53)",
     "31-trifecta-reworded": "lethal trifecta depends on the English injection phrases (#67)",
 }
 

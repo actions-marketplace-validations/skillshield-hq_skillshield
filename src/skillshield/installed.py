@@ -874,6 +874,10 @@ def scan_installed(
             )
         )
         results.append(result)
+    # Tool listings the agents load are compared with each other for SG-110.
+    active_scanner.flag_shadowed_tools(
+        [(result, Path(result.file_path)) for result in results if result.file_path]
+    )
 
     seen_errors: set[str] = set()
     for failure in discovery_errors:
